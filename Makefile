@@ -39,14 +39,32 @@ eval: synth
 	$(BIN)/ttd eval --in $(DEMO)/entra/events.jsonl --labels $(DEMO)/entra/labels.json --format entra
 
 demo: build
+	@if [ -f $(DEMO)/receiver.pid ]; then kill $$(cat $(DEMO)/receiver.pid) 2>/dev/null || true; sleep 0.1; fi
 	rm -rf $(DEMO)
 	mkdir -p $(DEMO)/keys
 	$(BIN)/ttd keygen --out $(DEMO)/keys
+	@if curl -sf http://127.0.0.1:8787/healthz >/dev/null; then \
+		echo "127.0.0.1:8787 is already in use" >&2; \
+		exit 1; \
+	fi
 	$(BIN)/ssf-receiver --listen 127.0.0.1:8787 --pub $(DEMO)/keys/set-signer.pub.pem >$(DEMO)/receiver.log 2>&1 & echo $$! >$(DEMO)/receiver.pid
-	@for i in 1 2 3 4 5 6 7 8 9 10; do \
-		if curl -sf http://127.0.0.1:8787/healthz >/dev/null; then break; fi; \
+	@pid=$$(cat $(DEMO)/receiver.pid); \
+	ready=0; \
+	for i in 1 2 3 4 5 6 7 8 9 10; do \
+		if ! kill -0 $$pid 2>/dev/null; then \
+			echo "ssf-receiver exited before becoming ready" >&2; \
+			cat $(DEMO)/receiver.log >&2; \
+			exit 1; \
+		fi; \
+		if curl -sf http://127.0.0.1:8787/healthz >/dev/null; then ready=1; break; fi; \
 		sleep 0.2; \
-	done
+	done; \
+	if [ $$ready -ne 1 ]; then \
+		echo "ssf-receiver did not become ready" >&2; \
+		cat $(DEMO)/receiver.log >&2; \
+		kill $$pid 2>/dev/null || true; \
+		exit 1; \
+	fi
 	$(BIN)/ttd synth --out $(DEMO)/okta --format okta --seed $(SEED)
 	$(BIN)/ttd detect --in $(DEMO)/okta/events.jsonl --format okta --key $(DEMO)/keys/set-signer.pem --receiver http://127.0.0.1:8787/events
 	@echo
