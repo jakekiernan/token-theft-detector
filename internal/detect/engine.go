@@ -1,0 +1,399 @@
+package detect
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/jakekiernan/token-theft-detector/internal/geo"
+	"github.com/jakekiernan/token-theft-detector/internal/schema"
+	"github.com/jakekiernan/token-theft-detector/internal/state"
+)
+
+// Engine evaluates a time-ordered event stream. It is not safe for concurrent use.
+type Engine struct {
+	cfg          Config
+	store        *state.Store
+	watermark    time.Time
+	seenIDs      map[string]time.Time
+	useWallClock bool
+	now          func() time.Time
+	Stats        Stats
+}
+
+// Stats counts skipped or rejected events.
+type Stats struct {
+	Processed       int
+	RejectedSkew    int
+	DuplicateIDs    int
+	ParseErrors     int
+	EvictedSessions int
+	EvictedFamilies int
+	EvictedClients  int
+}
+
+// NewEngine constructs an engine with the given config.
+func NewEngine(cfg Config) *Engine {
+	if cfg.MaxSpeedKmh <= 0 {
+		cfg.MaxSpeedKmh = DefaultConfig().MaxSpeedKmh
+	}
+	if cfg.MinTravelKm <= 0 {
+		cfg.MinTravelKm = DefaultConfig().MinTravelKm
+	}
+	if cfg.ConcurrencyWindow <= 0 {
+		cfg.ConcurrencyWindow = DefaultConfig().ConcurrencyWindow
+	}
+	if cfg.BurstCount <= 0 {
+		cfg.BurstCount = DefaultConfig().BurstCount
+	}
+	if cfg.BurstWindow <= 0 {
+		cfg.BurstWindow = DefaultConfig().BurstWindow
+	}
+	if cfg.MaxFutureSkew <= 0 {
+		cfg.MaxFutureSkew = DefaultConfig().MaxFutureSkew
+	}
+	if cfg.ReorderLateness <= 0 {
+		cfg.ReorderLateness = DefaultConfig().ReorderLateness
+	}
+	if cfg.ReorderMax <= 0 {
+		cfg.ReorderMax = DefaultConfig().ReorderMax
+	}
+	return &Engine{
+		cfg:     cfg,
+		store:   state.New(cfg.State),
+		seenIDs: make(map[string]time.Time),
+		now:     func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// EnableWallClock rejects timestamps too far ahead of the process clock.
+// Batch mode leaves this off so historical logs remain usable; stream mode
+// turns it on so a single far-future event cannot wipe TTL state.
+func (e *Engine) EnableWallClock() { e.useWallClock = true }
+
+// Config returns the engine configuration.
+func (e *Engine) Config() Config { return e.cfg }
+
+// Store exposes state for tests.
+func (e *Engine) Store() *state.Store { return e.store }
+
+// Process evaluates one validated event and returns zero or more detections.
+func (e *Engine) Process(ev schema.Event) []Detection {
+	if err := ev.Validate(); err != nil {
+		e.Stats.ParseErrors++
+		return nil
+	}
+	if e.rejectSkew(ev.Timestamp) {
+		e.Stats.RejectedSkew++
+		return nil
+	}
+	if _, dup := e.seenIDs[ev.EventID]; dup {
+		e.Stats.DuplicateIDs++
+		return nil
+	}
+	e.seenIDs[ev.EventID] = ev.Timestamp
+	e.pruneSeen(ev.Timestamp)
+
+	if ev.Timestamp.After(e.watermark) {
+		e.watermark = ev.Timestamp
+	}
+	e.store.EvictExpired(ev.Timestamp)
+	e.Stats.Processed++
+
+	var out []Detection
+	out = append(out, e.detectRefreshReuse(ev)...)
+	out = append(out, e.detectUseAfterRevoke(ev)...)
+	out = append(out, e.detectSessionSignals(ev)...)
+	out = append(out, e.detectMintBurst(ev)...)
+	e.applyLifecycle(ev)
+
+	st := e.store.Stats
+	e.Stats.EvictedSessions = st.EvictedSessions
+	e.Stats.EvictedFamilies = st.EvictedFamilies
+	e.Stats.EvictedClients = st.EvictedClients
+	return out
+}
+
+func (e *Engine) rejectSkew(ts time.Time) bool {
+	if e.useWallClock && ts.After(e.now().Add(e.cfg.MaxFutureSkew)) {
+		return true
+	}
+	if e.watermark.IsZero() {
+		return false
+	}
+	if ts.After(e.watermark.Add(e.cfg.MaxFutureSkew)) {
+		return true
+	}
+	return false
+}
+
+func (e *Engine) pruneSeen(now time.Time) {
+	if len(e.seenIDs) < 50_000 {
+		return
+	}
+	cutoff := now.Add(-e.cfg.State.SessionTTL)
+	if e.cfg.State.SessionTTL <= 0 {
+		cutoff = now.Add(-24 * time.Hour)
+	}
+	for id, ts := range e.seenIDs {
+		if ts.Before(cutoff) {
+			delete(e.seenIDs, id)
+		}
+	}
+}
+
+func (e *Engine) detectRefreshReuse(ev schema.Event) []Detection {
+	if ev.EventType != schema.EventTokenRefresh {
+		return nil
+	}
+	familyID := ev.TokenFamilyID
+	presented := ev.RefreshTokenID
+	if presented == "" {
+		presented = ev.ParentRefreshTokenID
+	}
+	if familyID == "" || presented == "" {
+		return nil
+	}
+	fam := e.store.Family(familyID)
+	if fam == nil {
+		return nil
+	}
+	if !state.IsRetired(fam, presented) {
+		return nil
+	}
+	if e.cfg.ReuseGrace > 0 && !fam.LastSeen.IsZero() && ev.Timestamp.Sub(fam.LastSeen) <= e.cfg.ReuseGrace {
+		return nil
+	}
+	return []Detection{e.make(IDRefreshReuse, ev, "family", familyID,
+		"retired refresh token presented after rotation")}
+}
+
+func (e *Engine) detectUseAfterRevoke(ev schema.Event) []Detection {
+	if !ev.Success() {
+		return nil
+	}
+	switch ev.EventType {
+	case schema.EventSessionUse, schema.EventTokenUse, schema.EventTokenRefresh, schema.EventTokenIssue:
+	default:
+		return nil
+	}
+	if ev.SessionID == "" {
+		return nil
+	}
+	sess := e.store.Session(ev.SessionID)
+	if sess == nil || sess.RevokedAt.IsZero() {
+		return nil
+	}
+	if ev.Timestamp.Before(sess.RevokedAt.Add(e.cfg.RevokeSkew)) {
+		return nil
+	}
+	return []Detection{e.make(IDUseAfterRevoke, ev, "session", ev.SessionID,
+		"successful use after logout or revocation")}
+}
+
+func (e *Engine) detectSessionSignals(ev schema.Event) []Detection {
+	if !ev.Success() {
+		return nil
+	}
+	switch ev.EventType {
+	case schema.EventSessionStart, schema.EventSessionUse, schema.EventTokenUse, schema.EventTokenRefresh:
+	default:
+		return nil
+	}
+	if ev.SessionID == "" {
+		return nil
+	}
+	sess := e.store.EnsureSession(ev.SessionID, ev.ActorID, ev.ClientID, ev.Timestamp)
+	obs := observationFrom(ev)
+	var out []Detection
+
+	if !sess.Established.Time.IsZero() && ev.EventType != schema.EventSessionStart {
+		if d := e.replayDetection(sess, ev); d != nil {
+			out = append(out, *d)
+		}
+		if d := e.travelDetection(sess, ev); d != nil {
+			out = append(out, *d)
+		}
+		if d := e.concurrentDetection(sess, ev); d != nil {
+			out = append(out, *d)
+		}
+	}
+
+	e.store.AddObservation(sess, obs)
+	return out
+}
+
+func (e *Engine) replayDetection(sess *state.Session, ev schema.Event) *Detection {
+	if _, fired := sess.Fired[IDSessionReplay]; fired {
+		return nil
+	}
+	base := sess.Established
+	deviceChanged := ev.DeviceID != "" && base.DeviceID != "" && ev.DeviceID != base.DeviceID
+	asnChanged := ev.ASN != 0 && base.ASN != 0 && ev.ASN != base.ASN
+	uaChanged := ev.UserAgent != "" && base.UserAgent != "" && ev.UserAgent != base.UserAgent
+
+	fire := false
+	if deviceChanged {
+		fire = true
+	} else if !e.cfg.ReplayRequireDevice && asnChanged && uaChanged {
+		fire = true
+	}
+	if !fire {
+		return nil
+	}
+	sess.Fired[IDSessionReplay] = struct{}{}
+	d := e.make(IDSessionReplay, ev, "session", ev.SessionID, "session used from a new device or ASN and user agent")
+	return &d
+}
+
+func (e *Engine) travelDetection(sess *state.Session, ev schema.Event) *Detection {
+	if _, fired := sess.Fired[IDImpossibleTravel]; fired {
+		return nil
+	}
+	if !ev.HasGeo() || !sess.Last.HasGeo {
+		return nil
+	}
+	dt := ev.Timestamp.Sub(sess.Last.Time).Seconds()
+	if dt <= 0 {
+		return nil
+	}
+	dist := geo.DistanceKm(sess.Last.Lat, sess.Last.Lon, *ev.Lat, *ev.Lon)
+	if dist < e.cfg.MinTravelKm {
+		return nil
+	}
+	speed := geo.SpeedKmh(dist, dt)
+	if speed <= e.cfg.MaxSpeedKmh {
+		return nil
+	}
+	sess.Fired[IDImpossibleTravel] = struct{}{}
+	d := e.make(IDImpossibleTravel, ev, "session", ev.SessionID,
+		fmt.Sprintf("implied speed %.0f km/h over %.0f km", speed, dist))
+	return &d
+}
+
+func (e *Engine) concurrentDetection(sess *state.Session, ev schema.Event) *Detection {
+	if _, fired := sess.Fired[IDConcurrentNet]; fired {
+		return nil
+	}
+	if ev.ASN == 0 {
+		return nil
+	}
+	windowStart := ev.Timestamp.Add(-e.cfg.ConcurrencyWindow)
+	for _, obs := range sess.Observations {
+		if obs.Time.Before(windowStart) {
+			continue
+		}
+		if obs.ASN != 0 && obs.ASN != ev.ASN {
+			sess.Fired[IDConcurrentNet] = struct{}{}
+			d := e.make(IDConcurrentNet, ev, "session", ev.SessionID,
+				fmt.Sprintf("session seen on two ASNs within %s", e.cfg.ConcurrencyWindow))
+			return &d
+		}
+	}
+	return nil
+}
+
+func (e *Engine) detectMintBurst(ev schema.Event) []Detection {
+	if !ev.Success() {
+		return nil
+	}
+	switch ev.EventType {
+	case schema.EventTokenIssue, schema.EventTokenRefresh:
+	default:
+		return nil
+	}
+	client := e.store.EnsureClient(ev.ClientID, ev.Timestamp)
+	e.store.RecordMint(client, ev.Timestamp, e.cfg.BurstWindow)
+	if len(client.Mints) < e.cfg.BurstCount {
+		client.BurstOpen = false
+		return nil
+	}
+	if client.BurstOpen {
+		return nil
+	}
+	client.BurstOpen = true
+	return []Detection{e.make(IDMintBurst, ev, "client", ev.ClientID,
+		fmt.Sprintf("%d token mints in %s", len(client.Mints), e.cfg.BurstWindow))}
+}
+
+func (e *Engine) applyLifecycle(ev schema.Event) {
+	switch ev.EventType {
+	case schema.EventTokenIssue:
+		if ev.Success() && ev.TokenFamilyID != "" && ev.RefreshTokenID != "" {
+			fam := e.store.EnsureFamily(ev.TokenFamilyID, ev.ActorID, ev.ClientID, ev.SessionID, ev.Timestamp)
+			if fam.Current == "" {
+				fam.Current = ev.RefreshTokenID
+			}
+		}
+	case schema.EventTokenRefresh:
+		e.applyRefresh(ev)
+	case schema.EventLogout, schema.EventSessionEnd, schema.EventTokenRevoke:
+		if ev.SessionID != "" {
+			sess := e.store.EnsureSession(ev.SessionID, ev.ActorID, ev.ClientID, ev.Timestamp)
+			if sess.RevokedAt.IsZero() || ev.Timestamp.Before(sess.RevokedAt) {
+				sess.RevokedAt = ev.Timestamp
+			}
+		}
+	}
+
+	if ev.Success() && ev.SessionID != "" {
+		switch ev.EventType {
+		case schema.EventSessionStart, schema.EventSessionUse, schema.EventTokenUse, schema.EventTokenRefresh:
+			// observations already recorded in detectSessionSignals
+		}
+	}
+}
+
+func (e *Engine) applyRefresh(ev schema.Event) {
+	if ev.TokenFamilyID == "" {
+		return
+	}
+	fam := e.store.EnsureFamily(ev.TokenFamilyID, ev.ActorID, ev.ClientID, ev.SessionID, ev.Timestamp)
+	presented := ev.ParentRefreshTokenID
+	if presented == "" {
+		presented = ev.RefreshTokenID
+	}
+	if !ev.Success() {
+		return
+	}
+	if presented != "" && fam.Current != "" && presented == fam.Current && ev.RefreshTokenID != "" && ev.RefreshTokenID != fam.Current {
+		e.store.Retire(fam, fam.Current)
+		fam.Current = ev.RefreshTokenID
+		return
+	}
+	if fam.Current == "" && ev.RefreshTokenID != "" {
+		fam.Current = ev.RefreshTokenID
+	}
+}
+
+func (e *Engine) make(ruleID string, ev schema.Event, subjectType, subjectID, summary string) Detection {
+	rule, _ := RuleByID(ruleID)
+	return Detection{
+		RuleID:      ruleID,
+		Severity:    rule.Severity,
+		Timestamp:   ev.Timestamp,
+		EventID:     ev.EventID,
+		ActorID:     ev.ActorID,
+		ClientID:    ev.ClientID,
+		SessionID:   ev.SessionID,
+		FamilyID:    ev.TokenFamilyID,
+		Summary:     summary,
+		SubjectType: subjectType,
+		SubjectID:   subjectID,
+	}
+}
+
+func observationFrom(ev schema.Event) state.Observation {
+	obs := state.Observation{
+		Time:      ev.Timestamp,
+		IP:        ev.IP,
+		ASN:       ev.ASN,
+		UserAgent: ev.UserAgent,
+		DeviceID:  ev.DeviceID,
+	}
+	if ev.HasGeo() {
+		obs.HasGeo = true
+		obs.Lat = *ev.Lat
+		obs.Lon = *ev.Lon
+	}
+	return obs
+}

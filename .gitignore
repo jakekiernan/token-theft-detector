@@ -1,0 +1,10 @@
+/bin/
+/dist/
+/coverage.out
+/coverage.html
+/.demo/
+/tmp/
+*.exe
+*.test
+.idea/
+.vscode/

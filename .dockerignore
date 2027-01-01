@@ -1,0 +1,7 @@
+.git
+.demo
+bin
+coverage.out
+coverage.html
+*.md
+.github
