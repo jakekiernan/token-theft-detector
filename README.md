@@ -102,7 +102,8 @@ make eval
 ./bin/ttd rules
 ./bin/ttd synth --out /tmp/entra --format entra --seed 42
 ./bin/ttd detect --in /tmp/entra/events.jsonl --format entra
-./bin/ttd stream --format normalized < /tmp/events.jsonl
+./bin/ttd synth --out /tmp/normalized --format normalized --seed 42
+./bin/ttd stream --format normalized < /tmp/normalized/events.jsonl
 ```
 
 `--key` and `--receiver` sign and push SETs. The receiver URL must be loopback.
