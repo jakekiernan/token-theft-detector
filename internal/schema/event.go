@@ -1,4 +1,4 @@
-// Package schema defines the normalized IdP event consumed by the detector.
+// Package schema is the canonical event record shared by adapters and the engine.
 package schema
 
 import (
@@ -8,47 +8,37 @@ import (
 	"unicode/utf8"
 )
 
-// Source identifies which adapter produced the event.
+// Source is the adapter that produced the event.
 type Source string
 
+// Adapter sources.
 const (
-	// SourceOkta marks events adapted from Okta System Log-style JSON.
-	SourceOkta Source = "okta"
-	// SourceEntra marks events adapted from Entra sign-in-style JSON.
-	SourceEntra Source = "entra"
-	// SourceNormalized marks events already in the canonical schema.
+	SourceOkta       Source = "okta"
+	SourceEntra      Source = "entra"
 	SourceNormalized Source = "normalized"
 )
 
 // EventType is the normalized lifecycle action.
 type EventType string
 
+// Normalized lifecycle actions.
 const (
-	// EventSessionStart is the first observation of a session.
 	EventSessionStart EventType = "session_start"
-	// EventSessionEnd is a session termination that is not an explicit logout.
-	EventSessionEnd EventType = "session_end"
-	// EventSessionUse is a mid-session authentication or SSO event.
-	EventSessionUse EventType = "session_use"
-	// EventTokenIssue is an initial token grant.
-	EventTokenIssue EventType = "token_issue"
-	// EventTokenRefresh is a refresh-token grant.
+	EventSessionEnd   EventType = "session_end"
+	EventSessionUse   EventType = "session_use"
+	EventTokenIssue   EventType = "token_issue"
 	EventTokenRefresh EventType = "token_refresh"
-	// EventTokenUse is presentation of an already issued token.
-	EventTokenUse EventType = "token_use"
-	// EventTokenRevoke is explicit token revocation.
-	EventTokenRevoke EventType = "token_revoke"
-	// EventLogout is user or admin logout.
-	EventLogout EventType = "logout"
+	EventTokenUse     EventType = "token_use"
+	EventTokenRevoke  EventType = "token_revoke"
+	EventLogout       EventType = "logout"
 )
 
-// Outcome is the IdP result for the event.
+// Outcome is the IdP result.
 type Outcome string
 
+// IdP outcomes.
 const (
-	// OutcomeSuccess is a successful IdP event.
 	OutcomeSuccess Outcome = "success"
-	// OutcomeFailure is a failed IdP event.
 	OutcomeFailure Outcome = "failure"
 )
 
@@ -59,8 +49,7 @@ const (
 	maxTagLen   = 32
 )
 
-// Event is the detector's canonical record. Token secrets are never required;
-// identifiers are opaque IDs as they appear in IdP logs.
+// Event is the detector's canonical record. Token secrets are not required.
 type Event struct {
 	EventID              string    `json:"event_id"`
 	Timestamp            time.Time `json:"timestamp"`
@@ -85,7 +74,7 @@ type Event struct {
 	NetworkTags          []string  `json:"network_tags,omitempty"`
 }
 
-// HasGeo reports whether both coordinates are present and in range.
+// HasGeo reports whether lat/lon are present and in range.
 func (e Event) HasGeo() bool {
 	if e.Lat == nil || e.Lon == nil {
 		return false
@@ -93,12 +82,12 @@ func (e Event) HasGeo() bool {
 	return *e.Lat >= -90 && *e.Lat <= 90 && *e.Lon >= -180 && *e.Lon <= 180
 }
 
-// Success reports a successful IdP outcome.
+// Success reports outcome == success.
 func (e Event) Success() bool {
 	return e.Outcome == OutcomeSuccess
 }
 
-// Validate checks required fields and bounds. It does not interpret detections.
+// Validate checks required fields and size bounds.
 func (e Event) Validate() error {
 	if err := checkID("event_id", e.EventID, true); err != nil {
 		return err

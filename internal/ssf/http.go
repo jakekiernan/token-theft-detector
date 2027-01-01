@@ -14,8 +14,8 @@ import (
 
 const maxSETBytes = 64 << 10
 
-// Push delivers a compact SET to a receiver URL. Only http(s) URLs are allowed.
-// The demo binds the receiver to loopback; this check still rejects non-HTTP schemes.
+// Push posts a compact SET. The demo receiver is loopback-only, so non-loopback
+// hosts are rejected to keep a mis-set --receiver from becoming an SSRF.
 func Push(client *http.Client, receiverURL, token string) error {
 	u, err := url.Parse(receiverURL)
 	if err != nil {
@@ -59,17 +59,16 @@ type Receiver struct {
 
 // Received is a verified SET kept for the demo listing.
 type Received struct {
-	JTI    string          `json:"jti"`
-	Claims Claims          `json:"claims"`
-	Raw    json.RawMessage `json:"-"`
+	JTI    string `json:"jti"`
+	Claims Claims `json:"claims"`
 }
 
-// NewReceiver constructs a receiver with an empty jti cache.
+// NewReceiver starts with an empty jti cache.
 func NewReceiver(cfg ReceiverConfig) *Receiver {
 	return &Receiver{cfg: cfg, seen: make(map[string]time.Time)}
 }
 
-// Handler returns the HTTP mux.
+// Handler serves /healthz and /events.
 func (r *Receiver) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -159,13 +158,4 @@ func ListenAndServe(addr string, handler http.Handler, allowNonLoopback bool) er
 		MaxHeaderBytes:    8 << 10,
 	}
 	return srv.ListenAndServe()
-}
-
-// Events returns a copy of verified events.
-func (r *Receiver) Events() []Received {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]Received, len(r.events))
-	copy(out, r.events)
-	return out
 }

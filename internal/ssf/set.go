@@ -17,13 +17,15 @@ import (
 )
 
 const (
-	// TypeSET is the RFC 8417 explicit type.
+	// TypeSET is the RFC 8417 §2.3 explicit type. Receivers reject other typ values
+	// so a SET cannot be confused with an access token (RFC 8417 §4).
 	TypeSET = "secevent+jwt"
+)
 
-	// EventSessionRevoked is the CAEP session-revoked event type URI.
-	EventSessionRevoked = "https://schemas.openid.net/secevent/caep/event-type/session-revoked"
-	// EventTokenClaimsChange is the CAEP token-claims-change event type URI.
-	EventTokenClaimsChange = "https://schemas.openid.net/secevent/caep/event-type/token-claims-change" //nolint:gosec // public CAEP URI, not a credential
+// CAEP 1.0 event type URIs.
+const (
+	EventSessionRevoked    = "https://schemas.openid.net/secevent/caep/event-type/session-revoked"
+	EventTokenClaimsChange = "https://schemas.openid.net/secevent/caep/event-type/token-claims-change" //nolint:gosec // public CAEP URI
 )
 
 // TransmitterConfig identifies this detector as a SET issuer.
@@ -62,7 +64,7 @@ type Claims struct {
 	Detection map[string]string          `json:"https://github.com/jakekiernan/token-theft-detector/detection,omitempty"`
 }
 
-// SignDetection builds and signs a SET for one detection.
+// SignDetection builds a CAEP SET for one detection and signs it ES256.
 func SignDetection(cfg TransmitterConfig, d detect.Detection) (string, error) {
 	if cfg.Key == nil {
 		return "", fmt.Errorf("signing key is required")
@@ -166,7 +168,7 @@ func asn1ToP1363(asn1Sig []byte) ([]byte, error) {
 	return sig, nil
 }
 
-// Verify parses and checks a compact SET.
+// Verify checks alg, typ, signature, and the RFC 8417 required claims.
 func Verify(token string, cfg ReceiverConfig) (Claims, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {

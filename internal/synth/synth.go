@@ -1,4 +1,4 @@
-// Package synth generates labeled synthetic IdP traffic for offline evaluation.
+// Package synth builds the labeled dataset used by make eval and make demo.
 package synth
 
 import (

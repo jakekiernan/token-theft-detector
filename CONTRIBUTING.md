@@ -1,10 +1,10 @@
 # Contributing
 
-This is a public portfolio repository. Contributions should stay on synthetic data and public specifications.
+Synthetic data and public specs only.
 
 ## Setup
 
-Go 1.27.5 or the current 1.27 patch release is required.
+Go 1.27.5 or a later 1.27 patch.
 
 ```bash
 make test
@@ -12,16 +12,13 @@ make lint
 make demo
 ```
 
-`golangci-lint` v2.16.0 and `govulncheck` are used in CI.
+CI runs `golangci-lint` v2.16.0 and `govulncheck`.
 
-## Expectations
+## Rules
 
-- Keep the module free of unnecessary dependencies.
-- Add table-driven tests for detection changes, including a negative case.
-- Do not commit real IdP logs, tenant IDs, employee data, or signing keys.
-- Update `docs/detections.md` and the README when a tunable or metric changes.
-- Run `gofmt` and `make lint` before opening a pull request.
+- No new dependencies without a reason.
+- Detection changes need a table-driven test and a negative case.
+- Do not commit real IdP logs, tenant IDs, or signing keys.
+- If a tunable or metric changes, update `docs/detections.md` and the README.
 
-## Pull requests
-
-Describe the security tradeoff, not only the code change. If a detection becomes stricter or looser, say which false positives or false negatives move.
+Say which false positives or false negatives move.

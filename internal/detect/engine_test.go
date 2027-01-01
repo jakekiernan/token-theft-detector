@@ -66,7 +66,7 @@ func TestRefreshReuseAfterRotation(t *testing.T) {
 	reuse.RefreshTokenID = "rt0"
 	dets := collect(t, []schema.Event{issue, rot, reuse})
 	if !hasRule(dets, IDRefreshReuse) {
-		t.Fatalf("expected TTD-001, got %#v", dets)
+		t.Fatal(dets)
 	}
 }
 
@@ -81,7 +81,7 @@ func TestLegitimateRotationDoesNotFire(t *testing.T) {
 	rot.RefreshTokenID = "rt1"
 	dets := collect(t, []schema.Event{issue, rot})
 	if hasRule(dets, IDRefreshReuse) {
-		t.Fatalf("unexpected reuse: %#v", dets)
+		t.Fatal(dets)
 	}
 }
 
@@ -92,7 +92,7 @@ func TestSessionReplayNewDevice(t *testing.T) {
 	replay.DeviceID = "dev-attacker"
 	dets := collect(t, []schema.Event{start, replay})
 	if !hasRule(dets, IDSessionReplay) {
-		t.Fatalf("expected TTD-002, got %#v", dets)
+		t.Fatal(dets)
 	}
 }
 
@@ -103,7 +103,7 @@ func TestUAChangeAloneIsNotReplay(t *testing.T) {
 	use.UserAgent = "Mozilla/5.0 Chrome/121"
 	dets := collect(t, []schema.Event{start, use})
 	if hasRule(dets, IDSessionReplay) {
-		t.Fatalf("UA-only change should not fire: %#v", dets)
+		t.Fatal(dets)
 	}
 }
 
@@ -116,7 +116,7 @@ func TestImpossibleTravel(t *testing.T) {
 	away.ASN = 2516
 	dets := collect(t, []schema.Event{start, away})
 	if !hasRule(dets, IDImpossibleTravel) {
-		t.Fatalf("expected TTD-003, got %#v", dets)
+		t.Fatal(dets)
 	}
 }
 
@@ -128,7 +128,7 @@ func TestConcurrentASN(t *testing.T) {
 	other.IP = "198.51.100.9"
 	dets := collect(t, []schema.Event{start, other})
 	if !hasRule(dets, IDConcurrentNet) {
-		t.Fatalf("expected TTD-004, got %#v", dets)
+		t.Fatal(dets)
 	}
 }
 
@@ -139,7 +139,7 @@ func TestUseAfterLogout(t *testing.T) {
 	use := base("e3", ts(10), schema.EventSessionUse)
 	dets := collect(t, []schema.Event{start, logout, use})
 	if !hasRule(dets, IDUseAfterRevoke) {
-		t.Fatalf("expected TTD-005, got %#v", dets)
+		t.Fatal(dets)
 	}
 }
 
@@ -150,7 +150,7 @@ func TestUseWithinRevokeSkewIgnored(t *testing.T) {
 	use := base("e3", ts(6), schema.EventSessionUse)
 	dets := collect(t, []schema.Event{start, logout, use})
 	if hasRule(dets, IDUseAfterRevoke) {
-		t.Fatalf("skew window should suppress: %#v", dets)
+		t.Fatal(dets)
 	}
 }
 
@@ -166,7 +166,7 @@ func TestMintBurst(t *testing.T) {
 		dets = append(dets, eng.Process(ev)...)
 	}
 	if !hasRule(dets, IDMintBurst) {
-		t.Fatalf("expected TTD-006, got %#v", dets)
+		t.Fatal(dets)
 	}
 }
 

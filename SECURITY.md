@@ -1,21 +1,21 @@
 # Security
 
-This repository is a detector for synthetic identity-provider logs. It is a portfolio and research tool, not a production control plane.
+This is a log detector for synthetic IdP events. It does not revoke sessions.
 
-## What it does not do
+## Out of scope
 
-- It does not revoke sessions or tokens at an identity provider.
-- It does not authenticate callers. The demo receiver binds to loopback and verifies SET signatures.
-- Demo signing keys written by `ttd keygen` are local files. They are unfit for production.
+- No IdP API calls and no session revocation.
+- The demo receiver binds to loopback and checks SET signatures. It does not authenticate callers.
+- Keys from `ttd keygen` are local files. Do not reuse them.
 
-## Handling of log data
+## Input and output
 
-- Token secrets are not required. Identifiers in human-readable detection output are hashed.
-- Input lines are capped at 1 MiB. Feeds are capped at 1,000,000 lines.
-- The SET receiver caps request bodies at 64 KiB, rejects `alg` values other than ES256, requires `typ=secevent+jwt`, and rejects replayed `jti` values.
+- Token secrets are not required. Stdout hashes session and token identifiers.
+- Lines are capped at 1 MiB. Feeds are capped at 1,000,000 lines.
+- The receiver caps bodies at 64 KiB, accepts only ES256, requires `typ=secevent+jwt`, and rejects a replayed `jti`.
 
 ## Reporting
 
-If you find a vulnerability in this repository, open a private GitHub security advisory on `jakekiernan/token-theft-detector` or email the address on the GitHub profile for `jakekiernan`. Do not file a public issue for an unfixed vulnerability.
+Open a private GitHub security advisory on `jakekiernan/token-theft-detector`, or use the email on the `jakekiernan` GitHub profile. Do not file a public issue for an unfixed bug.
 
-Please include the affected command or package, a minimal reproduction on synthetic data, and the impact you observed.
+Include the command or package, a synthetic repro, and the impact.

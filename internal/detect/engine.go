@@ -31,7 +31,7 @@ type Stats struct {
 	EvictedClients  int
 }
 
-// NewEngine constructs an engine with the given config.
+// NewEngine fills zero tunables from DefaultConfig.
 func NewEngine(cfg Config) *Engine {
 	if cfg.MaxSpeedKmh <= 0 {
 		cfg.MaxSpeedKmh = DefaultConfig().MaxSpeedKmh
@@ -73,10 +73,7 @@ func (e *Engine) EnableWallClock() { e.useWallClock = true }
 // Config returns the engine configuration.
 func (e *Engine) Config() Config { return e.cfg }
 
-// Store exposes state for tests.
-func (e *Engine) Store() *state.Store { return e.store }
-
-// Process evaluates one validated event and returns zero or more detections.
+// Process evaluates one event and returns any detections it triggers.
 func (e *Engine) Process(ev schema.Event) []Detection {
 	if err := ev.Validate(); err != nil {
 		e.Stats.ParseErrors++
@@ -332,13 +329,6 @@ func (e *Engine) applyLifecycle(ev schema.Event) {
 			if sess.RevokedAt.IsZero() || ev.Timestamp.Before(sess.RevokedAt) {
 				sess.RevokedAt = ev.Timestamp
 			}
-		}
-	}
-
-	if ev.Success() && ev.SessionID != "" {
-		switch ev.EventType {
-		case schema.EventSessionStart, schema.EventSessionUse, schema.EventTokenUse, schema.EventTokenRefresh:
-			// observations already recorded in detectSessionSignals
 		}
 	}
 }

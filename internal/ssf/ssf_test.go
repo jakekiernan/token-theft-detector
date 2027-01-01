@@ -52,7 +52,7 @@ func TestSignAndVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, ok := claims.Events[EventSessionRevoked]; !ok {
-		t.Fatalf("expected session-revoked, got %#v", claims.Events)
+		t.Fatal(claims.Events)
 	}
 }
 
@@ -76,14 +76,14 @@ func TestMintBurstMapsToTokenClaimsChange(t *testing.T) {
 	}
 	raw, ok := claims.Events[EventTokenClaimsChange]
 	if !ok {
-		t.Fatal("expected token-claims-change")
+		t.Fatal(claims.Events)
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		t.Fatal(err)
 	}
 	if payload["claims"] == nil {
-		t.Fatal("claims required for token-claims-change")
+		t.Fatal(payload)
 	}
 }
 
@@ -104,20 +104,19 @@ func TestRejectAlgNoneAndWrongKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := Verify(tok, ReceiverConfig{Key: &other.Private.PublicKey, Issuer: "https://issuer.example", Audience: "https://aud.example"}); err == nil {
-		t.Fatal("wrong key must fail")
+		t.Fatal("wrong key accepted")
 	}
 
 	parts := strings.Split(tok, ".")
 	noneHeader := b64([]byte(`{"alg":"none","typ":"secevent+jwt"}`))
 	noneTok := noneHeader + "." + parts[1] + "."
 	if _, err := Verify(noneTok, ReceiverConfig{Key: &kp.Private.PublicKey}); err == nil {
-		t.Fatal("alg=none must fail")
+		t.Fatal("alg=none accepted")
 	}
 
 	badTyp := b64([]byte(`{"alg":"ES256","typ":"JWT"}`))
-	// signature will not match; still must not accept
 	if _, err := Verify(badTyp+"."+parts[1]+"."+parts[2], ReceiverConfig{Key: &kp.Private.PublicKey}); err == nil {
-		t.Fatal("wrong typ must fail")
+		t.Fatal("wrong typ accepted")
 	}
 }
 
@@ -143,7 +142,7 @@ func TestReceiverPushAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := Push(srv.Client(), srv.URL+"/events", tok); err == nil {
-		t.Fatal("replayed jti must fail")
+		t.Fatal("replayed jti accepted")
 	}
 
 	resp, err := srv.Client().Get(srv.URL + "/events")
@@ -153,7 +152,7 @@ func TestReceiverPushAndReplay(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(body), "session-revoked") {
-		t.Fatalf("listing missing event: %s", body)
+		t.Fatal(string(body))
 	}
 }
 
@@ -180,6 +179,6 @@ func TestListenRefusesNonLoopback(t *testing.T) {
 	t.Parallel()
 	err := ListenAndServe("0.0.0.0:0", http.NewServeMux(), false)
 	if err == nil {
-		t.Fatal("expected refuse")
+		t.Fatal("bound a non-loopback address")
 	}
 }

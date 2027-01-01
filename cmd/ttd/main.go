@@ -1,4 +1,4 @@
-// Command ttd detects session and refresh-token theft in IdP logs.
+// ttd detects session and refresh-token theft in IdP logs.
 package main
 
 import (

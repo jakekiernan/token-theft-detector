@@ -1,4 +1,4 @@
-// Package eval scores detections against labeled synthetic attacks.
+// Package eval matches detections to generator labels and reports precision and recall.
 package eval
 
 import (

@@ -1,4 +1,4 @@
-// Command ssf-receiver verifies and records CAEP Security Event Tokens.
+// ssf-receiver verifies CAEP SETs on a loopback listener.
 package main
 
 import (

@@ -1,50 +1,45 @@
 # Detections
 
-Each rule has an ID, severity, description, rationale, and tunables. Defaults are the values used by `make eval`.
+Defaults below are what `make eval` uses.
 
-## TTD-001 refresh token reuse after rotation
+## TTD-001 refresh reuse after rotation
 
-- Severity: critical
-- Tunable: `reuse_grace` (default `0`)
-- Fires when a refresh token is presented after it was rotated out of its family.
-- Rationale: RFC 9700 treats reuse of a rotated refresh token as evidence of theft. The detector cannot tell attacker from legitimate client, so the family is treated as compromised.
-- Tradeoff: a client that retries the previous refresh token after a lost response looks the same as theft. A grace window reduces that false positive and gives an attacker a replay window. The default is strict.
+Critical. Tunable: `reuse_grace` (default 0).
 
-## TTD-002 session replay from a new device
+Fires when a refresh token shows up after it was rotated out of its family. RFC 9700 treats that as a copied token. The detector cannot tell attacker from legitimate client, so the family is compromised.
 
-- Severity: high
-- Tunable: `replay_require_device_change` (default `false`)
-- Fires when an established session is used from a new `device_id`, or from a new ASN and user agent together.
-- ASN-only or user-agent-only changes do not fire. Mobile handoff and browser updates are common.
+A client that retries the old token after a lost response looks the same. A grace window hides that retry and also gives an attacker time to replay. Default is strict.
 
-## TTD-003 impossible travel within one session
+## TTD-002 session replay
 
-- Severity: high
-- Tunables: `max_speed_kmh` (default `900`), `min_travel_km` (default `500`)
-- Fires when two geo-located successes in one session imply speed above the threshold over at least the minimum distance.
-- VPN egress and bad mobile geolocation produce the same pattern.
+High. Tunable: `replay_require_device_change` (default false).
 
-## TTD-004 concurrent use from divergent networks
+Fires when an established session is used from a new `device_id`, or from a new ASN and user agent together. ASN-only or UA-only changes do not fire.
 
-- Severity: high
-- Tunable: `concurrency_window` (default `3m`)
-- Fires when one session is seen on two ASNs inside the window.
-- Mobile carrier handoff and VPN connect/disconnect are the main false-positive sources. CGNAT sharing of one IP across users does not fire this rule, because the rule is per session.
+## TTD-003 impossible travel
 
-## TTD-005 use after logout or revocation
+High. Tunables: `max_speed_kmh` (900), `min_travel_km` (500).
 
-- Severity: critical
-- Tunable: `revoke_skew` (default `2m`)
-- Fires on a successful session or token use after logout, session end, or revocation, once the skew window has passed.
-- Clock skew and delayed log delivery can hide or invent this signal. Batch mode sorts by timestamp. Stream mode uses a bounded reorder buffer.
+Two geo-located successes in one session imply speed above the threshold over at least the minimum distance. VPN egress and bad mobile geo look the same.
 
-## TTD-006 token minting burst per client
+## TTD-004 concurrent divergent networks
 
-- Severity: medium
-- Tunables: `burst_count` (default `25`), `burst_window` (default `30s`)
-- Fires once when a client exceeds the burst threshold.
-- Legitimate batch jobs and morning login storms can look the same.
+High. Tunable: `concurrency_window` (3m).
 
-## Memory bounds
+One session seen on two ASNs inside the window. Mobile handoff and VPN connect/disconnect are the usual false positives. Shared CGNAT addresses across users do not fire this rule.
 
-State is held in process memory with TTLs and caps (`max_sessions`, `max_families`, `max_clients`, retired-token ring, mint timestamp ring, observation ring). Eviction prefers bounded memory over completeness and can cause false negatives. Eviction counts are printed at the end of a run.
+## TTD-005 use after revocation
+
+Critical. Tunable: `revoke_skew` (2m).
+
+Successful use after logout, session end, or revocation, once the skew window has passed. Batch sorts by timestamp. Stream uses a bounded reorder buffer.
+
+## TTD-006 minting burst
+
+Medium. Tunables: `burst_count` (25), `burst_window` (30s).
+
+Fires once when a client exceeds the threshold. Batch jobs and morning login storms can look the same.
+
+## Memory
+
+Process memory, TTLs, and caps. Eviction can cause a miss. Eviction counts print at the end of a run.

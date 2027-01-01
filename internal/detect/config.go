@@ -6,7 +6,7 @@ import (
 	"github.com/jakekiernan/token-theft-detector/internal/state"
 )
 
-// Config holds detection tunables and state bounds.
+// Config holds detection tunables. Zero values are filled by NewEngine.
 type Config struct {
 	ReuseGrace          time.Duration
 	ReplayRequireDevice bool
@@ -22,7 +22,7 @@ type Config struct {
 	State               state.Config
 }
 
-// DefaultConfig is the evaluation baseline.
+// DefaultConfig is the baseline used by make eval.
 func DefaultConfig() Config {
 	return Config{
 		ReuseGrace:          0,
@@ -40,7 +40,7 @@ func DefaultConfig() Config {
 	}
 }
 
-// Detection is one fired rule instance.
+// Detection is one fired rule.
 type Detection struct {
 	RuleID      string    `json:"rule_id"`
 	Severity    Severity  `json:"severity"`

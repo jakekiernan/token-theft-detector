@@ -1,4 +1,4 @@
-// Package adapter converts IdP-native JSON into the normalized schema.
+// Package adapter maps Okta System Log-style and Entra sign-in-style JSON onto schema.Event.
 package adapter
 
 import (
@@ -14,13 +14,11 @@ import (
 // Format selects a parser.
 type Format string
 
+// Input formats accepted by Parse.
 const (
-	// FormatNormalized is the detector's canonical JSONL.
 	FormatNormalized Format = "normalized"
-	// FormatOkta is Okta System Log-style JSONL.
-	FormatOkta Format = "okta"
-	// FormatEntra is Entra ID sign-in-style JSONL.
-	FormatEntra Format = "entra"
+	FormatOkta       Format = "okta"
+	FormatEntra      Format = "entra"
 )
 
 const (
@@ -28,7 +26,7 @@ const (
 	maxLines     = 1_000_000
 )
 
-// ParseError records a rejected line without aborting the feed.
+// ParseError is a rejected line. The feed continues.
 type ParseError struct {
 	Line   int
 	Reason string
@@ -38,13 +36,13 @@ func (e ParseError) Error() string {
 	return fmt.Sprintf("line %d: %s", e.Line, e.Reason)
 }
 
-// Result is a parsed feed. Events that fail validation are omitted and counted.
+// Result holds accepted events and per-line parse errors.
 type Result struct {
 	Events []schema.Event
 	Errors []ParseError
 }
 
-// Parse reads JSON Lines in the given format.
+// Parse reads JSONL. Bad lines are collected; the feed continues.
 func Parse(r io.Reader, format Format) (Result, error) {
 	switch format {
 	case FormatNormalized, FormatOkta, FormatEntra:
@@ -83,7 +81,7 @@ func Parse(r io.Reader, format Format) (Result, error) {
 	return out, nil
 }
 
-// ParseLine converts one JSON object.
+// ParseLine converts one JSON object. Callers still need to Validate.
 func ParseLine(line []byte, format Format) (schema.Event, error) {
 	return parseLine(line, format)
 }

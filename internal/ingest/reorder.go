@@ -1,4 +1,4 @@
-// Package ingest feeds batch and streaming logs into the detection engine.
+// Package ingest runs batch files and streaming JSONL through the engine.
 package ingest
 
 import (
@@ -19,7 +19,7 @@ type Reorder struct {
 	Dropped  int
 }
 
-// NewReorder constructs a buffer.
+// NewReorder builds a lateness buffer. Non-positive arguments use the defaults.
 func NewReorder(lateness time.Duration, maxEvents int) *Reorder {
 	if lateness <= 0 {
 		lateness = 2 * time.Minute

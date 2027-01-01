@@ -12,7 +12,7 @@ import (
 	"github.com/jakekiernan/token-theft-detector/internal/schema"
 )
 
-// RunResult is the output of a detection pass.
+// RunResult is one detection pass.
 type RunResult struct {
 	Detections []detect.Detection
 	Events     int

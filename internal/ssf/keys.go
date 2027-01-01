@@ -1,5 +1,4 @@
-// Package ssf signs and verifies RFC 8417 Security Event Tokens and delivers
-// CAEP events to a local receiver.
+// Package ssf signs RFC 8417 SETs and accepts them on a loopback receiver.
 package ssf
 
 import (
@@ -19,7 +18,7 @@ type KeyPair struct {
 	KID     string
 }
 
-// GenerateKey creates a new P-256 key.
+// GenerateKey creates a P-256 demo key.
 func GenerateKey(kid string) (*KeyPair, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

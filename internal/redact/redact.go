@@ -1,4 +1,4 @@
-// Package redact hashes sensitive identifiers for logs and demo output.
+// Package redact hashes session and token identifiers before they hit stdout.
 package redact
 
 import (

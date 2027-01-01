@@ -1,4 +1,4 @@
-// Package state holds bounded, TTL-evicted detector memory.
+// Package state is the engine's in-memory session, token-family, and client maps.
 package state
 
 import (
@@ -18,7 +18,7 @@ type Config struct {
 	MaxObservationsPerSession  int
 }
 
-// DefaultConfig returns conservative bounds for a single process.
+// DefaultConfig is sized for a single detector process.
 func DefaultConfig() Config {
 	return Config{
 		SessionTTL:                 24 * time.Hour,
@@ -127,7 +127,7 @@ type Store struct {
 	Stats    Stats
 }
 
-// New constructs an empty store.
+// New applies default bounds to any zero field in cfg.
 func New(cfg Config) *Store {
 	return &Store{
 		cfg:      cfg.withDefaults(),
@@ -137,10 +137,7 @@ func New(cfg Config) *Store {
 	}
 }
 
-// Config returns the effective bounds.
-func (s *Store) Config() Config { return s.cfg }
-
-// Session returns an existing session or nil.
+// Session returns the tracked session, or nil.
 func (s *Store) Session(id string) *Session {
 	if id == "" {
 		return nil
@@ -148,7 +145,7 @@ func (s *Store) Session(id string) *Session {
 	return s.sessions[id]
 }
 
-// Family returns an existing family or nil.
+// Family returns the tracked token family, or nil.
 func (s *Store) Family(id string) *Family {
 	if id == "" {
 		return nil
@@ -156,7 +153,7 @@ func (s *Store) Family(id string) *Family {
 	return s.families[id]
 }
 
-// Client returns an existing client or nil.
+// Client returns the tracked client bucket, or nil.
 func (s *Store) Client(id string) *Client {
 	if id == "" {
 		return nil
@@ -164,7 +161,7 @@ func (s *Store) Client(id string) *Client {
 	return s.clients[id]
 }
 
-// EnsureSession returns the session, creating it if needed.
+// EnsureSession returns the session, creating it if needed. Caps may evict the oldest entry.
 func (s *Store) EnsureSession(id, actor, client string, now time.Time) *Session {
 	if id == "" {
 		return nil

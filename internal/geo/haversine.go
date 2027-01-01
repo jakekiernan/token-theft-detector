@@ -1,4 +1,4 @@
-// Package geo computes great-circle distance for impossible-travel checks.
+// Package geo is the haversine helper used by TTD-003.
 package geo
 
 import "math"

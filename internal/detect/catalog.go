@@ -1,16 +1,14 @@
-// Package detect implements session and refresh-token theft detections.
+// Package detect runs the six theft rules against a time-ordered event stream.
 package detect
 
 // Severity ranks operational urgency.
 type Severity string
 
+// Rule severities.
 const (
-	// SeverityCritical is reserved for high-confidence credential compromise.
 	SeverityCritical Severity = "critical"
-	// SeverityHigh is a strong heuristic theft signal.
-	SeverityHigh Severity = "high"
-	// SeverityMedium is an anomalous but noisier signal.
-	SeverityMedium Severity = "medium"
+	SeverityHigh     Severity = "high"
+	SeverityMedium   Severity = "medium"
 )
 
 // Rule is the public description of one detection.
@@ -23,22 +21,17 @@ type Rule struct {
 	Tunables    []string `json:"tunables"`
 }
 
+// Detection IDs. See docs/detections.md.
 const (
-	// IDRefreshReuse is refresh token reuse after rotation.
-	IDRefreshReuse = "TTD-001"
-	// IDSessionReplay is session use from a new device or ASN+UA.
-	IDSessionReplay = "TTD-002"
-	// IDImpossibleTravel is impossible travel within one session.
+	IDRefreshReuse     = "TTD-001"
+	IDSessionReplay    = "TTD-002"
 	IDImpossibleTravel = "TTD-003"
-	// IDConcurrentNet is concurrent use from divergent networks.
-	IDConcurrentNet = "TTD-004"
-	// IDUseAfterRevoke is token or session use after logout or revocation.
-	IDUseAfterRevoke = "TTD-005"
-	// IDMintBurst is an anomalous token minting burst per client.
-	IDMintBurst = "TTD-006"
+	IDConcurrentNet    = "TTD-004"
+	IDUseAfterRevoke   = "TTD-005"
+	IDMintBurst        = "TTD-006"
 )
 
-// Catalog returns the six detections in ID order.
+// Catalog returns the six detections.
 func Catalog() []Rule {
 	return []Rule{
 		{
@@ -92,7 +85,7 @@ func Catalog() []Rule {
 	}
 }
 
-// RuleByID returns the catalog entry or false.
+// RuleByID looks up a catalog entry.
 func RuleByID(id string) (Rule, bool) {
 	for _, r := range Catalog() {
 		if r.ID == id {

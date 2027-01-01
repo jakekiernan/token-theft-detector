@@ -1,33 +1,33 @@
 # token-theft-detector
 
-`token-theft-detector` reads identity-provider event logs, finds session and refresh-token theft, and emits signed OpenID Shared Signals / CAEP Security Event Tokens. It ships adapters for synthetic Okta System Log-style and Entra sign-in-style JSON, a labeled attack generator, batch and streaming modes, and a local receiver that verifies delivery. All data in this repository is synthetic.
+Reads IdP event logs, flags session and refresh-token theft, and emits signed CAEP Security Event Tokens. Adapters accept synthetic Okta System Log-style and Entra sign-in-style JSON. Everything in this repo is synthetic.
 
-## 30-second quickstart
+## Quickstart
 
-Go 1.27.5 (or the current 1.27 patch) is required. The demo is offline.
+Go 1.27.5 or a later 1.27 patch. Offline.
 
 ```bash
 make demo
 ```
 
-That command builds the binaries, starts a loopback SET receiver, generates Okta-style logs, runs detection, prints precision and recall, runs stream mode, and checks that the receiver accepted the signed events.
+Builds both binaries, starts a loopback SET receiver, generates Okta-style logs, runs detection, prints precision/recall, then runs stream mode.
 
-## What it detects
+## Detections
 
 | ID | Signal | Severity |
 | --- | --- | --- |
 | TTD-001 | Refresh token reuse after rotation (RFC 9700) | critical |
 | TTD-002 | Session replay from a new device, or ASN and user agent together | high |
 | TTD-003 | Impossible travel within one session | high |
-| TTD-004 | Concurrent use of one session from divergent ASNs | high |
-| TTD-005 | Token or session use after logout or revocation | critical |
+| TTD-004 | One session on two ASNs inside the concurrency window | high |
+| TTD-005 | Use after logout or revocation | critical |
 | TTD-006 | Token minting burst per client | medium |
 
-Details, tunables, and rationale: [docs/detections.md](docs/detections.md). Schema and adapter limits: [docs/schema.md](docs/schema.md). Design record: [docs/plan.md](docs/plan.md).
+Tunables: [docs/detections.md](docs/detections.md). Schema: [docs/schema.md](docs/schema.md). Design notes: [docs/plan.md](docs/plan.md).
 
 ## Example output
 
-From `make demo` on the default seed (`42`), Okta-style synthetic logs:
+`make demo`, seed 42, Okta-style logs:
 
 ```
 2026-06-02T00:09:00Z TTD-001 severity=critical subject=family/dae00119a23f event=evt-000606 retired refresh token presented after rotation
@@ -35,11 +35,11 @@ From `make demo` on the default seed (`42`), Okta-style synthetic logs:
 events=632 detections=63 parse_errors=0 skew_rejects=0 duplicate_ids=0 evicted_sessions=24
 ```
 
-Subject identifiers in this output are hashed. The receiver accepted 63 verified SETs.
+Subject IDs are hashed. The receiver accepted 63 verified SETs.
 
-## Measured precision and recall
+## Precision and recall
 
-`make eval` scores the default synthetic dataset (632 events, 41 labeled attacks, seed 42). Matching collapses repeated alerts for the same rule and subject. Numbers below are from that run, for normalized, Okta-style, and Entra-style encodings of the same dataset:
+Default dataset: 632 events, 41 labeled attacks, seed 42. Repeated alerts for the same rule and subject count once. Same numbers for normalized, Okta-style, and Entra-style encodings:
 
 ```
 rule     tp  fp  fn  precision  recall
@@ -52,21 +52,21 @@ TTD-006   1   0   0      1.000   1.000
 overall  41  22   0      0.651   1.000
 ```
 
-Recall is 1.000 on this set. Precision is pulled down by TTD-003 and TTD-004. That is intentional: the generator includes benign VPN egress jumps and mobile ASN handoffs.
+Recall is 1.000 here. TTD-003 and TTD-004 lose precision because the generator includes VPN jumps and mobile ASN handoffs.
 
-`go test -race -coverprofile=coverage.out ./...` reported **74.8%** statement coverage on the same tree.
+`go test -race -coverprofile=coverage.out ./...` reported 75.1% statement coverage.
 
-## False-positive tradeoffs
+## False positives
 
-Network signals are heuristic. Token lineage signals are stronger when the IdP logs rotation.
+Token lineage is the strong signal when the IdP logs rotation. Geo and ASN are not.
 
-- **Mobile networks.** A phone can change ASN and IP while the device and user agent stay the same. TTD-002 ignores ASN-only changes. TTD-004 treats an ASN split inside three minutes as concurrent use, so a fast carrier handoff is a false positive. Ten such handoffs are in the default set.
-- **VPNs.** Connecting a VPN can move a session across continents in seconds and change ASN. That looks like impossible travel and concurrent divergent networks. Six VPN jumps are in the default set and account for the TTD-003 false positives and six of the TTD-004 false positives.
-- **CGNAT.** Many users share one address. TTD-004 keys off session ID and ASN, not shared IP, so unrelated users behind CGNAT do not look like one stolen session. The cost is weaker evidence when an attacker stays on the same ASN.
-- **Refresh retries.** A client that retries a rotated refresh token after a lost response is indistinguishable from theft. `reuse_grace` can suppress immediate retries; the default is zero because a grace window is also an evasion window.
-- **Clock skew and ordering.** TTD-005 ignores use within two minutes of revocation. Batch mode sorts by timestamp. Stream mode holds a two-minute reorder buffer and rejects timestamps more than 24 hours ahead of the process clock.
+- **Mobile.** ASN and IP change while device and UA stay put. TTD-002 ignores ASN-only changes. TTD-004 fires on an ASN split inside three minutes, so a fast handoff is a false positive. Ten of those are in the default set.
+- **VPN.** A connect can jump continents and change ASN. That looks like TTD-003 and TTD-004. Six VPN jumps account for the TTD-003 false positives and six of the TTD-004 false positives.
+- **CGNAT.** Many users share one address. TTD-004 keys off session ID and ASN, not shared IP. An attacker who stays on the same ASN will not trip it.
+- **Refresh retries.** A client retrying a rotated refresh token after a lost response looks like theft. `reuse_grace` can hide immediate retries. Default is zero: a grace window is also a replay window.
+- **Skew and order.** TTD-005 ignores use within two minutes of revocation. Batch sorts by timestamp. Stream holds a two-minute reorder buffer and, in stream mode, drops timestamps more than 24 hours ahead of the process clock.
 
-Bounded memory (24h session TTL, hard caps) can evict state before a late reuse. The default dataset spans more than 24 hours, so the run reports session evictions. That is a false-negative tradeoff, not a crash.
+Session TTL is 24 hours. The default dataset runs longer than that, so the demo reports evictions. A late reuse after eviction is a miss.
 
 ## Architecture
 
@@ -79,19 +79,19 @@ flowchart LR
   OKTA --> ADP[Adapters]
   ENTRA --> ADP
   NORM --> ADP
-  ADP --> REORDER[Bounded reorder buffer]
-  REORDER --> ENG[Detection engine]
-  ENG --> STATE[TTL and capacity-capped state]
+  ADP --> REORDER[Reorder buffer]
+  REORDER --> ENG[Engine]
+  ENG --> STATE[Capped state]
   ENG --> DET[Detections]
-  DET --> SET[ES256 SET signer]
-  SET --> RX[Loopback SSF receiver]
-  DET --> EVAL[Precision and recall]
+  DET --> SET[ES256 SET]
+  SET --> RX[Loopback receiver]
+  DET --> EVAL[Precision / recall]
   LABELS --> EVAL
 ```
 
-Batch mode sorts a file by timestamp and runs the engine. Stream mode reads JSON lines, applies the reorder buffer, and emits detections as events become ready. Both modes share the same engine and state bounds.
+Batch sorts a file, then runs the engine. Stream reads lines, applies the reorder buffer, and emits as events become ready.
 
-On detection the engine signs an RFC 8417 SET (`alg=ES256`, `typ=secevent+jwt`) with CAEP `session-revoked` or, for TTD-006, `token-claims-change`. The demo receiver checks signature, type, issuer, audience, and `jti` replay.
+A detection becomes an RFC 8417 SET (`alg=ES256`, `typ=secevent+jwt`) with CAEP `session-revoked`, or `token-claims-change` for TTD-006. The receiver checks signature, type, issuer, audience, and `jti` replay.
 
 ## Other commands
 
@@ -105,15 +105,15 @@ make eval
 ./bin/ttd stream --format normalized < /tmp/events.jsonl
 ```
 
-`ttd detect --key` and `--receiver` sign and push SETs. The receiver URL must be loopback.
+`--key` and `--receiver` sign and push SETs. The receiver URL must be loopback.
 
 ## Limits
 
-- No live Okta or Entra API connector. Adapters parse exported-style JSON only.
-- No persistent state. Restarting the process forgets sessions and token families.
-- Demo keys and the loopback receiver are not a production SSF transmitter.
-- Public Entra sign-in records often omit refresh-token family lineage. TTD-001 needs those fields.
-- Geo and ASN values are taken from the log. This tool does not ship a GeoIP database.
+- No live Okta or Entra connector.
+- State is process memory. Restart forgets sessions and families.
+- Demo keys and the loopback receiver are not an SSF transmitter.
+- Entra sign-in logs often omit refresh-token lineage. TTD-001 needs those fields.
+- Lat/lon and ASN come from the log. No GeoIP database.
 
 ## Container
 
