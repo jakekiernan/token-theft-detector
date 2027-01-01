@@ -1,6 +1,6 @@
 # token-theft-detector
 
-Reads IdP event logs, flags session and refresh-token theft, and emits signed CAEP Security Event Tokens. Adapters accept synthetic Okta System Log-style and Entra sign-in-style JSON. Everything in this repo is synthetic.
+Reads IdP event logs, flags session and refresh-token theft, and emits signed CAEP Security Event Tokens through an OpenID SSF 1.0 transmitter. Adapters accept synthetic Okta System Log-style and Entra sign-in-style JSON. Everything in this repo is synthetic.
 
 ## Quickstart
 
@@ -10,7 +10,7 @@ Go 1.27.5 or a later 1.27 patch. Offline.
 make demo
 ```
 
-Builds both binaries, starts a loopback SET receiver, generates Okta-style logs, runs detection, prints precision/recall, then runs stream mode.
+Builds both binaries, starts a loopback SSF transmitter and SET receiver, generates Okta-style logs, runs detection against a SQLite state file, prints precision/recall, reopens that state file, then runs stream mode.
 
 ## Detections
 
@@ -32,10 +32,10 @@ Tunables: [docs/detections.md](docs/detections.md). Schema: [docs/schema.md](doc
 ```
 2026-06-02T00:09:00Z TTD-001 severity=critical subject=family/dae00119a23f event=evt-000606 retired refresh token presented after rotation
 2026-06-02T10:55:00Z TTD-005 severity=critical subject=session/6c4871cc026a event=evt-000628 successful use after logout or revocation
-events=632 detections=63 parse_errors=0 skew_rejects=0 duplicate_ids=0 evicted_sessions=24
+events=632 detections=63 parse_errors=0 skew_rejects=0 duplicate_ids=0 evicted_sessions=0
 ```
 
-Subject IDs are hashed. The receiver accepted 63 verified SETs.
+Subject IDs are hashed. The receiver accepted 64 verified SETs: one verification event and 63 CAEP events.
 
 ## Precision and recall
 
@@ -54,7 +54,7 @@ overall  41  22   0      0.651   1.000
 
 Recall is 1.000 here. TTD-003 and TTD-004 lose precision because the generator includes VPN jumps and mobile ASN handoffs.
 
-`go test -race -coverprofile=coverage.out ./...` reported 75.1% statement coverage.
+`go test -race -coverprofile=coverage.out ./...` reported 65.6% statement coverage.
 
 ## False positives
 
@@ -66,7 +66,7 @@ Token lineage is the strong signal when the IdP logs rotation. Geo and ASN are n
 - **Refresh retries.** A client retrying a rotated refresh token after a lost response looks like theft. `reuse_grace` can hide immediate retries. Default is zero: a grace window is also a replay window.
 - **Skew and order.** TTD-005 ignores use within two minutes of revocation. Batch sorts by timestamp. Stream holds a two-minute reorder buffer and, in stream mode, drops timestamps more than 24 hours ahead of the process clock.
 
-Session TTL is 24 hours. The default dataset runs longer than that, so the demo reports evictions. A late reuse after eviction is a miss.
+In-memory runs use a 24 hour session TTL. `--state` defaults session and family TTL to 168 hours so a restart can still see a slow reuse. The default dataset runs longer than 24 hours, so an in-memory run reports evictions. A late reuse after eviction is a miss.
 
 ## Architecture
 
@@ -81,17 +81,19 @@ flowchart LR
   NORM --> ADP
   ADP --> REORDER[Reorder buffer]
   REORDER --> ENG[Engine]
-  ENG --> STATE[Capped state]
+  ENG --> STATE[SQLite or memory state]
   ENG --> DET[Detections]
-  DET --> SET[ES256 SET]
-  SET --> RX[Loopback receiver]
+  DET --> TX[SSF transmitter]
+  TX --> RX[Loopback receiver]
   DET --> EVAL[Precision / recall]
   LABELS --> EVAL
 ```
 
 Batch sorts a file, then runs the engine. Stream reads lines, applies the reorder buffer, and emits as events become ready.
 
-A detection becomes an RFC 8417 SET (`alg=ES256`, `typ=secevent+jwt`) with CAEP `session-revoked`, or `token-claims-change` for TTD-006. The receiver checks signature, type, issuer, audience, and `jti` replay.
+A detection becomes an RFC 8417 SET (`alg=ES256`, `typ=secevent+jwt`) with CAEP `session-revoked`, or `token-claims-change` for TTD-006. `sub_id` is an RFC 9493 complex subject. The transmitter publishes SSF 1.0 metadata, JWKS, stream create/read/update/delete, status, subjects, and verification. Delivery is RFC 8935 push or RFC 8936 poll. The receiver checks signature, type, issuer, audience, and required claims.
+
+`--state` opens a SQLite file in WAL mode and writes session baselines and refresh-token family lineage after each event.
 
 ## Other commands
 
@@ -103,16 +105,16 @@ make eval
 ./bin/ttd synth --out /tmp/entra --format entra --seed 42
 ./bin/ttd detect --in /tmp/entra/events.jsonl --format entra
 ./bin/ttd synth --out /tmp/normalized --format normalized --seed 42
-./bin/ttd stream --format normalized < /tmp/normalized/events.jsonl
+./bin/ttd stream --format normalized --state /tmp/ttd-state.db < /tmp/normalized/events.jsonl
+./bin/ttd serve --listen 127.0.0.1:8788 --key .demo/keys/set-signer.pem --token demo-ssf-token --iss http://127.0.0.1:8788
 ```
 
-`--key` and `--receiver` sign and push SETs. The receiver URL must be loopback.
+`--ssf` and `--token` publish detections to a running transmitter. `--receiver` still posts a signed SET to a loopback URL. Push endpoints default to loopback.
 
 ## Limits
 
 - No live Okta or Entra connector.
-- State is process memory. Restart forgets sessions and families.
-- Demo keys and the loopback receiver are not an SSF transmitter.
+- Demo keys, the bearer token, and loopback HTTP are for local interop, not a public deployment.
 - Entra sign-in logs often omit refresh-token lineage. TTD-001 needs those fields.
 - Lat/lon and ASN come from the log. No GeoIP database.
 

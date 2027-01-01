@@ -1,0 +1,6 @@
+{
+  "events_requested": [
+    "https://schemas.openid.net/secevent/caep/event-type/session-revoked"
+  ],
+  "description": "poll stream"
+}

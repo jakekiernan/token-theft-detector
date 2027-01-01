@@ -141,8 +141,8 @@ func TestReceiverPushAndReplay(t *testing.T) {
 	if err := Push(srv.Client(), srv.URL+"/events", tok); err != nil {
 		t.Fatal(err)
 	}
-	if err := Push(srv.Client(), srv.URL+"/events", tok); err == nil {
-		t.Fatal("replayed jti accepted")
+	if err := Push(srv.Client(), srv.URL+"/events", tok); err != nil {
+		t.Fatal(err)
 	}
 
 	resp, err := srv.Client().Get(srv.URL + "/events")

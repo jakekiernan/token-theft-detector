@@ -111,19 +111,25 @@ func (r *Receiver) handlePush(w http.ResponseWriter, req *http.Request) {
 	token := strings.TrimSpace(string(body))
 	claims, err := Verify(token, r.cfg)
 	if err != nil {
-		http.Error(w, "invalid SET", http.StatusUnauthorized)
+		writeSETError(w, "invalid_request", "SET failed validation")
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pruneLocked()
-	if _, dup := r.seen[claims.JWTID]; dup {
-		http.Error(w, "replayed jti", http.StatusConflict)
-		return
+	// RFC 8935 §2: a duplicate delivery is acknowledged the same way as the first.
+	if _, dup := r.seen[claims.JWTID]; !dup {
+		r.seen[claims.JWTID] = time.Now().UTC()
+		r.events = append(r.events, Received{JTI: claims.JWTID, Claims: claims})
 	}
-	r.seen[claims.JWTID] = time.Now().UTC()
-	r.events = append(r.events, Received{JTI: claims.JWTID, Claims: claims})
 	w.WriteHeader(http.StatusAccepted)
+}
+
+func writeSETError(w http.ResponseWriter, code, desc string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Language", "en")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]string{"err": code, "description": desc})
 }
 
 func (r *Receiver) pruneLocked() {

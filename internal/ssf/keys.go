@@ -1,4 +1,4 @@
-// Package ssf signs RFC 8417 SETs and accepts them on a loopback receiver.
+// Package ssf signs RFC 8417 SETs, runs an SSF 1.0 transmitter, and accepts SETs on a loopback receiver.
 package ssf
 
 import (

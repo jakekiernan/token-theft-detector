@@ -1,7 +1,10 @@
-// Package state is the engine's in-memory session, token-family, and client maps.
+// Package state holds session, token-family, and client maps for the engine.
+// The in-memory maps are the working set. OpenSQLite writes the same maps to a
+// WAL-mode SQLite file so a restart keeps lineage for slow-burn reuse.
 package state
 
 import (
+	"database/sql"
 	"time"
 )
 
@@ -125,6 +128,7 @@ type Store struct {
 	families map[string]*Family
 	clients  map[string]*Client
 	Stats    Stats
+	db       *sql.DB
 }
 
 // New applies default bounds to any zero field in cfg.
@@ -373,4 +377,27 @@ func (s *Store) dropOldestClient() {
 // Counts returns live map sizes.
 func (s *Store) Counts() (sessions, families, clients int) {
 	return len(s.sessions), len(s.families), len(s.clients)
+}
+
+// Flush writes the working set to SQLite. Memory-only stores ignore it.
+func (s *Store) Flush() error {
+	if s.db == nil {
+		return nil
+	}
+	return s.persist()
+}
+
+// Close flushes and releases the SQLite handle.
+func (s *Store) Close() error {
+	if s.db == nil {
+		return nil
+	}
+	if err := s.persist(); err != nil {
+		_ = s.db.Close()
+		s.db = nil
+		return err
+	}
+	err := s.db.Close()
+	s.db = nil
+	return err
 }

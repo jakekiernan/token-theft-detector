@@ -1,0 +1,12 @@
+{
+  "format": "complex",
+  "user": {
+    "format": "iss_sub",
+    "iss": "https://token-theft-detector.example/demo",
+    "sub": "user-1"
+  },
+  "session": {
+    "format": "opaque",
+    "id": "sess-1"
+  }
+}
