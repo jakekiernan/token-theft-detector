@@ -1,0 +1,11 @@
+{
+  "delivery": {
+    "method": "urn:ietf:rfc:8935",
+    "endpoint_url": "http://127.0.0.1:8787/events"
+  },
+  "events_requested": [
+    "https://schemas.openid.net/secevent/caep/event-type/session-revoked",
+    "https://schemas.openid.net/secevent/caep/event-type/token-claims-change"
+  ],
+  "description": "loopback push stream"
+}

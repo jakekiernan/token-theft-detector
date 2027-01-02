@@ -52,13 +52,19 @@ type jwtHeader struct {
 	Kid string `json:"kid,omitempty"`
 }
 
+// SSF 1.0 control event type URIs.
+const (
+	EventVerification  = "https://schemas.openid.net/secevent/ssf/event-type/verification"
+	EventStreamUpdated = "https://schemas.openid.net/secevent/ssf/event-type/stream-updated"
+)
+
 // Claims is the SET envelope plus CAEP events.
 type Claims struct {
 	Issuer    string                     `json:"iss"`
 	IssuedAt  int64                      `json:"iat"`
 	JWTID     string                     `json:"jti"`
 	Audience  string                     `json:"aud"`
-	SubjectID map[string]string          `json:"sub_id"`
+	SubjectID json.RawMessage            `json:"sub_id"`
 	Events    map[string]json.RawMessage `json:"events"`
 	Txn       string                     `json:"txn,omitempty"`
 	Detection map[string]string          `json:"https://github.com/jakekiernan/token-theft-detector/detection,omitempty"`
@@ -88,18 +94,18 @@ func SignDetection(cfg TransmitterConfig, d detect.Detection) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	sub, err := json.Marshal(DetectionSubject(cfg.Issuer, d.ActorID, d.SessionID, d.ClientID))
+	if err != nil {
+		return "", err
+	}
 	claims := Claims{
-		Issuer:   cfg.Issuer,
-		IssuedAt: now.Unix(),
-		JWTID:    jti,
-		Audience: cfg.Audience,
-		SubjectID: map[string]string{
-			"format": "iss_sub",
-			"iss":    cfg.Issuer,
-			"sub":    d.ActorID,
-		},
-		Events: map[string]json.RawMessage{eventURI: rawPayload},
-		Txn:    d.EventID,
+		Issuer:    cfg.Issuer,
+		IssuedAt:  now.Unix(),
+		JWTID:     jti,
+		Audience:  cfg.Audience,
+		SubjectID: sub,
+		Events:    map[string]json.RawMessage{eventURI: rawPayload},
+		Txn:       d.EventID,
 		Detection: map[string]string{
 			"rule_id":      d.RuleID,
 			"severity":     string(d.Severity),
@@ -114,7 +120,7 @@ func caepPayload(d detect.Detection) (string, map[string]any, error) {
 	reason := map[string]string{"en": d.Summary}
 	base := map[string]any{
 		"event_timestamp":   d.Timestamp.Unix(),
-		"initiating_entity": "system",
+		"initiating_entity": "policy",
 		"reason_admin":      reason,
 		"reason_user":       map[string]string{"en": "A security policy ended or re-evaluated this session."},
 	}
@@ -127,6 +133,34 @@ func caepPayload(d detect.Detection) (string, map[string]any, error) {
 	default:
 		return "", nil, fmt.Errorf("no CAEP mapping for %s", d.RuleID)
 	}
+}
+
+// SignClaims signs an arbitrary SSF SET. Used for verification and stream-updated events.
+func SignClaims(cfg TransmitterConfig, claims Claims) (string, error) {
+	if cfg.Key == nil {
+		return "", fmt.Errorf("signing key is required")
+	}
+	if claims.Issuer == "" {
+		claims.Issuer = cfg.Issuer
+	}
+	if claims.Audience == "" {
+		claims.Audience = cfg.Audience
+	}
+	if claims.IssuedAt == 0 {
+		now := time.Now().UTC()
+		if cfg.Now != nil {
+			now = cfg.Now().UTC()
+		}
+		claims.IssuedAt = now.Unix()
+	}
+	if claims.JWTID == "" {
+		jti, err := randomID()
+		if err != nil {
+			return "", err
+		}
+		claims.JWTID = jti
+	}
+	return sign(cfg, claims)
 }
 
 func sign(cfg TransmitterConfig, claims Claims) (string, error) {
@@ -217,6 +251,23 @@ func Verify(token string, cfg ReceiverConfig) (Claims, error) {
 	}
 	if len(claims.Events) == 0 {
 		return Claims{}, fmt.Errorf("events claim is required")
+	}
+	if len(claims.SubjectID) == 0 {
+		return Claims{}, fmt.Errorf("sub_id is required")
+	}
+	if _, err := ParseSubject(claims.SubjectID); err != nil {
+		return Claims{}, fmt.Errorf("sub_id: %w", err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(pb, &raw); err != nil {
+		return Claims{}, fmt.Errorf("payload json: %w", err)
+	}
+	// SSF 1.0 §4.1.2 and §4.1.7: sub and exp would make a SET look like an access token.
+	if _, ok := raw["sub"]; ok {
+		return Claims{}, fmt.Errorf("sub claim is forbidden")
+	}
+	if _, ok := raw["exp"]; ok {
+		return Claims{}, fmt.Errorf("exp claim is forbidden")
 	}
 	if cfg.Issuer != "" && claims.Issuer != cfg.Issuer {
 		return Claims{}, fmt.Errorf("issuer mismatch")

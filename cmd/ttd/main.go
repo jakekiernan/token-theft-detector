@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/jakekiernan/token-theft-detector/internal/ingest"
 	"github.com/jakekiernan/token-theft-detector/internal/redact"
 	"github.com/jakekiernan/token-theft-detector/internal/ssf"
+	"github.com/jakekiernan/token-theft-detector/internal/state"
 	"github.com/jakekiernan/token-theft-detector/internal/synth"
 )
 
@@ -37,6 +39,8 @@ func main() {
 		err = cmdEval(os.Args[2:])
 	case "keygen":
 		err = cmdKeygen(os.Args[2:])
+	case "serve":
+		err = cmdServe(os.Args[2:])
 	case "rules":
 		err = cmdRules()
 	case "help", "-h", "--help":
@@ -56,9 +60,10 @@ func usage() {
 
 Usage:
   ttd synth   --out DIR [--format normalized|okta|entra] [--seed N]
-  ttd detect  --in FILE --format FMT [--key PEM] [--receiver URL] [--json]
-  ttd stream  --format FMT [--in FILE] [--key PEM] [--receiver URL]
+  ttd detect  --in FILE --format FMT [--state FILE] [--key PEM] [--receiver URL] [--ssf URL --token TOKEN] [--json]
+  ttd stream  --format FMT [--in FILE] [--state FILE] [--key PEM] [--receiver URL] [--ssf URL --token TOKEN]
   ttd eval    --in FILE --labels FILE --format FMT
+  ttd serve   --listen ADDR --key PEM --token TOKEN [--iss URL] [--aud URL]
   ttd keygen  --out DIR
   ttd rules
 `)
@@ -117,6 +122,10 @@ func cmdDetect(args []string, stream bool) error {
 	format := fs.String("format", "normalized", "normalized, okta, or entra")
 	keyPath := fs.String("key", "", "PKCS#8 private key for SET signing")
 	receiver := fs.String("receiver", "", "SET receiver URL")
+	ssfURL := fs.String("ssf", "", "SSF transmitter base URL")
+	token := fs.String("token", "", "bearer token for --ssf")
+	statePath := fs.String("state", "", "SQLite state file")
+	sessionTTL := fs.Duration("session-ttl", 0, "session and family TTL; default 24h, or 168h with --state")
 	issuer := fs.String("iss", "https://token-theft-detector.example/demo", "SET issuer")
 	audience := fs.String("aud", "https://token-theft-detector.example/receiver", "SET audience")
 	asJSON := fs.Bool("json", false, "print detections as JSON")
@@ -124,7 +133,25 @@ func cmdDetect(args []string, stream bool) error {
 		return err
 	}
 	fmtSel := adapter.Format(*format)
-	engine := detect.NewEngine(detect.DefaultConfig())
+	cfg := detect.DefaultConfig()
+	if *sessionTTL > 0 {
+		cfg.State.SessionTTL = *sessionTTL
+		cfg.State.FamilyTTL = *sessionTTL
+	} else if *statePath != "" {
+		cfg.State.SessionTTL = 168 * time.Hour
+		cfg.State.FamilyTTL = 168 * time.Hour
+	}
+	var engine *detect.Engine
+	if *statePath != "" {
+		store, err := state.OpenSQLite(*statePath, cfg.State)
+		if err != nil {
+			return err
+		}
+		engine = detect.NewEngineWithStore(cfg, store)
+	} else {
+		engine = detect.NewEngine(cfg)
+	}
+	defer func() { _ = engine.Close() }()
 
 	var signer *ssf.TransmitterConfig
 	if *keyPath != "" {
@@ -137,10 +164,16 @@ func cmdDetect(args []string, stream bool) error {
 	if *receiver != "" && signer == nil {
 		return fmt.Errorf("--receiver requires --key")
 	}
+	if *ssfURL != "" && *token == "" {
+		return fmt.Errorf("--ssf requires --token")
+	}
 
 	emit := func(d detect.Detection) error {
 		if err := printDetection(d, *asJSON); err != nil {
 			return err
+		}
+		if *ssfURL != "" {
+			return publishDetection(*ssfURL, *token, d)
 		}
 		if signer == nil || *receiver == "" {
 			return nil
@@ -210,6 +243,72 @@ func cmdEval(args []string) error {
 	fmt.Print(eval.FormatReport(report))
 	fmt.Fprintf(os.Stderr, "events=%d detections=%d parse_errors=%d\n", result.Events, len(result.Detections), len(result.Errors))
 	return nil
+}
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	listen := fs.String("listen", "127.0.0.1:8788", "loopback listen address")
+	keyPath := fs.String("key", "", "PKCS#8 private key for SET signing")
+	token := fs.String("token", "", "bearer token for stream management")
+	issuer := fs.String("iss", "", "issuer URL; default is http://LISTEN")
+	audience := fs.String("aud", "https://token-theft-detector.example/receiver", "SET audience")
+	allowNonLoopback := fs.Bool("allow-non-loopback", false, "permit binding outside loopback")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *keyPath == "" || *token == "" {
+		return fmt.Errorf("--key and --token are required")
+	}
+	key, err := ssf.LoadPrivateKey(*keyPath)
+	if err != nil {
+		return err
+	}
+	iss := *issuer
+	if iss == "" {
+		iss = "http://" + *listen
+	}
+	tr, err := ssf.NewTransmitter(ssf.ServerConfig{
+		Issuer:      iss,
+		Audience:    *audience,
+		KID:         "ttd-demo",
+		Key:         key,
+		BearerToken: *token,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "ssf transmitter listening on %s issuer=%s\n", *listen, iss)
+	return ssf.ListenAndServeTransmitter(*listen, tr.Handler(), *allowNonLoopback)
+}
+
+func publishDetection(base, token string, d detect.Detection) error {
+	body, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, stringsTrimRight(base)+"/ssf/publish", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("ssf publish status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func stringsTrimRight(s string) string {
+	for len(s) > 0 && s[len(s)-1] == '/' {
+		s = s[:len(s)-1]
+	}
+	return s
 }
 
 func printDetection(d detect.Detection, asJSON bool) error {

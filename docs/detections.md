@@ -42,4 +42,4 @@ Fires once when a client exceeds the threshold. Batch jobs and morning login sto
 
 ## Memory
 
-Process memory, TTLs, and caps. Eviction can cause a miss. Eviction counts print at the end of a run.
+`--state` stores session baselines and refresh-token families in SQLite. Without it, state is process memory. TTLs and caps still apply. Eviction can cause a miss. Eviction counts print at the end of a run.

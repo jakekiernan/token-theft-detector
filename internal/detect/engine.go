@@ -31,8 +31,14 @@ type Stats struct {
 	EvictedClients  int
 }
 
-// NewEngine fills zero tunables from DefaultConfig.
+// NewEngine fills zero tunables from DefaultConfig and uses an in-memory store.
 func NewEngine(cfg Config) *Engine {
+	return NewEngineWithStore(cfg, nil)
+}
+
+// NewEngineWithStore uses store when it is non-nil. A SQLite store lets
+// session baselines and refresh-token families survive a process restart.
+func NewEngineWithStore(cfg Config, store *state.Store) *Engine {
 	if cfg.MaxSpeedKmh <= 0 {
 		cfg.MaxSpeedKmh = DefaultConfig().MaxSpeedKmh
 	}
@@ -57,12 +63,23 @@ func NewEngine(cfg Config) *Engine {
 	if cfg.ReorderMax <= 0 {
 		cfg.ReorderMax = DefaultConfig().ReorderMax
 	}
+	if store == nil {
+		store = state.New(cfg.State)
+	}
 	return &Engine{
 		cfg:     cfg,
-		store:   state.New(cfg.State),
+		store:   store,
 		seenIDs: make(map[string]time.Time),
 		now:     func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// Close flushes persistent state.
+func (e *Engine) Close() error {
+	if e.store == nil {
+		return nil
+	}
+	return e.store.Close()
 }
 
 // EnableWallClock rejects timestamps too far ahead of the process clock.
@@ -102,6 +119,7 @@ func (e *Engine) Process(ev schema.Event) []Detection {
 	out = append(out, e.detectSessionSignals(ev)...)
 	out = append(out, e.detectMintBurst(ev)...)
 	e.applyLifecycle(ev)
+	_ = e.store.Flush()
 
 	st := e.store.Stats
 	e.Stats.EvictedSessions = st.EvictedSessions
