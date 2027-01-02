@@ -40,6 +40,34 @@ func TestSyntheticEvalRecall(t *testing.T) {
 	if report.Overall.Recall < 1 {
 		t.Fatalf("overall recall %.3f\n%s", report.Overall.Recall, eval.FormatReport(report))
 	}
+	if report.Overall.FP != 0 {
+		t.Fatalf("overall fp=%d\n%s", report.Overall.FP, eval.FormatReport(report))
+	}
+}
+
+func TestSyntheticEvalOtherSeeds(t *testing.T) {
+	for _, seed := range []uint64{7, 99} {
+		opts := synth.DefaultOptions()
+		opts.Seed = seed
+		ds := synth.Generate(opts)
+		dir := t.TempDir()
+		if err := synth.WriteJSONL(dir, "normalized", ds); err != nil {
+			t.Fatal(err)
+		}
+		eng := detect.NewEngine(detect.DefaultConfig())
+		res, err := ingest.Batch(filepath.Join(dir, "events.jsonl"), adapter.FormatNormalized, eng)
+		if err != nil {
+			t.Fatal(err)
+		}
+		labels, err := eval.LoadLabels(filepath.Join(dir, "labels.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := eval.Score(labels, res.Detections)
+		if report.Overall.Recall < 1 || report.Overall.FP != 0 {
+			t.Fatalf("seed %d\n%s", seed, eval.FormatReport(report))
+		}
+	}
 }
 
 func TestOktaAndEntraRoundTripEval(t *testing.T) {

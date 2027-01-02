@@ -17,6 +17,19 @@ func TestGenerateDeterministicAndLabeled(t *testing.T) {
 	if len(a.Events) != len(b.Events) || a.Events[0].EventID != b.Events[0].EventID {
 		t.Fatal("generator is not deterministic")
 	}
+	other := Generate(Options{Seed: 7, Users: 40, BenignSessions: 80, AttacksPerRule: 8, Start: DefaultOptions().Start})
+	same := len(other.Events) == len(a.Events)
+	if same {
+		for i := range a.Events {
+			if !a.Events[i].Timestamp.Equal(other.Events[i].Timestamp) || a.Events[i].City != other.Events[i].City || a.Events[i].ASN != other.Events[i].ASN {
+				same = false
+				break
+			}
+		}
+	}
+	if same {
+		t.Fatal("different seeds produced the same dataset")
+	}
 	seen := map[string]int{}
 	for _, lab := range a.Labels {
 		seen[lab.RuleID]++

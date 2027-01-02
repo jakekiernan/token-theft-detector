@@ -20,13 +20,13 @@ Fires when an established session is used from a new `device_id`, or from a new 
 
 High. Tunables: `max_speed_kmh` (900), `min_travel_km` (500).
 
-Two geo-located successes in one session imply speed above the threshold over at least the minimum distance. VPN egress and bad mobile geo look the same.
+Two geo-located successes in one session imply speed above the threshold over at least the minimum distance. A clean hop on a stable device and user agent is treated as VPN egress or bad geo: the rule fires immediately only when device or user agent also changed. Otherwise it waits until the origin location is seen again and the return trip is still impossible. A one-shot distant use that never returns and keeps the same identity is a miss.
 
 ## TTD-004 concurrent divergent networks
 
 High. Tunable: `concurrency_window` (3m).
 
-One session seen on two ASNs inside the window. Mobile handoff and VPN connect/disconnect are the usual false positives. Shared CGNAT addresses across users do not fire this rule.
+One session seen on two ASNs inside the window is not enough. A single ASN change with a stable device and user agent is treated as mobile handoff or VPN connect. The rule fires when that split comes with a device or user-agent change, or when the session bounces back to the earlier ASN inside the window. Shared CGNAT addresses across users do not fire this rule.
 
 ## TTD-005 use after revocation
 

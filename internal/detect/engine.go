@@ -264,21 +264,36 @@ func (e *Engine) travelDetection(sess *state.Session, ev schema.Event) *Detectio
 	if _, fired := sess.Fired[IDImpossibleTravel]; fired {
 		return nil
 	}
-	if !ev.HasGeo() || !sess.Last.HasGeo {
+	obs := observationFrom(ev)
+	if !obs.HasGeo {
 		return nil
 	}
-	dt := ev.Timestamp.Sub(sess.Last.Time).Seconds()
-	if dt <= 0 {
-		return nil
+
+	// A clean geo hop on a stable device is how VPN egress and bad mobile
+	// geolocation usually look. Fire immediately only when identity also
+	// changed. Otherwise wait until the origin location is seen again while
+	// the distant sighting is still recent enough to be impossible travel.
+	if dist, speed, hop := e.impossibleHop(sess.Last, obs); hop && identityChanged(sess.Established, obs) {
+		return e.fireTravel(sess, ev, speed, dist)
 	}
-	dist := geo.DistanceKm(sess.Last.Lat, sess.Last.Lon, *ev.Lat, *ev.Lon)
-	if dist < e.cfg.MinTravelKm {
-		return nil
+	for i, origin := range sess.Observations {
+		if !e.nearOrigin(origin, obs) {
+			continue
+		}
+		for _, mid := range sess.Observations[i+1:] {
+			dist, speed, hop := e.impossibleHop(origin, mid)
+			if !hop {
+				continue
+			}
+			if _, _, back := e.impossibleHop(mid, obs); back {
+				return e.fireTravel(sess, ev, speed, dist)
+			}
+		}
 	}
-	speed := geo.SpeedKmh(dist, dt)
-	if speed <= e.cfg.MaxSpeedKmh {
-		return nil
-	}
+	return nil
+}
+
+func (e *Engine) fireTravel(sess *state.Session, ev schema.Event, speed, dist float64) *Detection {
 	sess.Fired[IDImpossibleTravel] = struct{}{}
 	d := e.make(IDImpossibleTravel, ev, "session", ev.SessionID,
 		fmt.Sprintf("implied speed %.0f km/h over %.0f km", speed, dist))
@@ -293,18 +308,74 @@ func (e *Engine) concurrentDetection(sess *state.Session, ev schema.Event) *Dete
 		return nil
 	}
 	windowStart := ev.Timestamp.Add(-e.cfg.ConcurrencyWindow)
-	for _, obs := range sess.Observations {
-		if obs.Time.Before(windowStart) {
+	obs := observationFrom(ev)
+	divergent := false
+	bounced := false
+	seenCurrent := false
+	sawOtherAfterCurrent := false
+	for _, prev := range sess.Observations {
+		if prev.Time.Before(windowStart) {
 			continue
 		}
-		if obs.ASN != 0 && obs.ASN != ev.ASN {
-			sess.Fired[IDConcurrentNet] = struct{}{}
-			d := e.make(IDConcurrentNet, ev, "session", ev.SessionID,
-				fmt.Sprintf("session seen on two ASNs within %s", e.cfg.ConcurrencyWindow))
-			return &d
+		if prev.ASN == 0 {
+			continue
 		}
+		if prev.ASN != ev.ASN {
+			divergent = true
+			if seenCurrent {
+				sawOtherAfterCurrent = true
+			}
+			continue
+		}
+		seenCurrent = true
 	}
-	return nil
+	bounced = seenCurrent && sawOtherAfterCurrent
+	if !divergent {
+		return nil
+	}
+	// A single ASN change with the same device and user agent is a handoff
+	// or VPN connect. Concurrent theft shows up as a bounce back to the
+	// earlier network, or as a network split plus an identity change.
+	if !bounced && !identityChanged(sess.Established, obs) {
+		return nil
+	}
+	sess.Fired[IDConcurrentNet] = struct{}{}
+	d := e.make(IDConcurrentNet, ev, "session", ev.SessionID,
+		fmt.Sprintf("session seen on two ASNs within %s", e.cfg.ConcurrencyWindow))
+	return &d
+}
+
+func (e *Engine) impossibleHop(from, to state.Observation) (dist, speed float64, ok bool) {
+	if !from.HasGeo || !to.HasGeo {
+		return 0, 0, false
+	}
+	dt := to.Time.Sub(from.Time).Seconds()
+	if dt <= 0 {
+		return 0, 0, false
+	}
+	dist = geo.DistanceKm(from.Lat, from.Lon, to.Lat, to.Lon)
+	if dist < e.cfg.MinTravelKm {
+		return dist, 0, false
+	}
+	speed = geo.SpeedKmh(dist, dt)
+	return dist, speed, speed > e.cfg.MaxSpeedKmh
+}
+
+func (e *Engine) nearOrigin(a, b state.Observation) bool {
+	if !a.HasGeo || !b.HasGeo {
+		return false
+	}
+	return geo.DistanceKm(a.Lat, a.Lon, b.Lat, b.Lon) < e.cfg.MinTravelKm
+}
+
+func identityChanged(base, obs state.Observation) bool {
+	if base.DeviceID != "" && obs.DeviceID != "" && base.DeviceID != obs.DeviceID {
+		return true
+	}
+	if base.UserAgent != "" && obs.UserAgent != "" && base.UserAgent != obs.UserAgent {
+		return true
+	}
+	return false
 }
 
 func (e *Engine) detectMintBurst(ev schema.Event) []Detection {
