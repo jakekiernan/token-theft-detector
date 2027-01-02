@@ -114,8 +114,59 @@ func TestImpossibleTravel(t *testing.T) {
 	away.Lat = ptr(35.6762)
 	away.Lon = ptr(139.6503)
 	away.ASN = 2516
+	back := base("e3", ts(12), schema.EventSessionUse)
+	dets := collect(t, []schema.Event{start, away, back})
+	if !hasRule(dets, IDImpossibleTravel) {
+		t.Fatal(dets)
+	}
+}
+
+func TestImpossibleTravelIdentityChange(t *testing.T) {
+	t.Parallel()
+	start := base("e1", ts(0), schema.EventSessionStart)
+	away := base("e2", ts(10), schema.EventSessionUse)
+	away.Lat = ptr(35.6762)
+	away.Lon = ptr(139.6503)
+	away.ASN = 2516
+	away.DeviceID = "dev-attacker"
 	dets := collect(t, []schema.Event{start, away})
 	if !hasRule(dets, IDImpossibleTravel) {
+		t.Fatal(dets)
+	}
+}
+
+func TestSlowReturnAfterTravelDoesNotFire(t *testing.T) {
+	t.Parallel()
+	start := base("e1", ts(0), schema.EventSessionStart)
+	away := base("e2", ts(0).Add(14*time.Hour), schema.EventSessionUse)
+	away.Lat = ptr(35.6762)
+	away.Lon = ptr(139.6503)
+	away.ASN = 2516
+	back := base("e3", ts(0).Add(28*time.Hour), schema.EventSessionUse)
+	dets := collect(t, []schema.Event{start, away, back})
+	if hasRule(dets, IDImpossibleTravel) {
+		t.Fatal(dets)
+	}
+}
+
+func TestVPNHopIsNotImpossibleTravel(t *testing.T) {
+	t.Parallel()
+	start := base("e1", ts(0), schema.EventSessionStart)
+	away := base("e2", ts(2), schema.EventSessionUse)
+	away.Lat = ptr(35.6762)
+	away.Lon = ptr(139.6503)
+	away.ASN = 2516
+	away.IP = "203.0.113.40"
+	stay := base("e3", ts(20), schema.EventSessionUse)
+	stay.Lat = ptr(35.6762)
+	stay.Lon = ptr(139.6503)
+	stay.ASN = 2516
+	stay.IP = "203.0.113.40"
+	dets := collect(t, []schema.Event{start, away, stay})
+	if hasRule(dets, IDImpossibleTravel) {
+		t.Fatal(dets)
+	}
+	if hasRule(dets, IDConcurrentNet) {
 		t.Fatal(dets)
 	}
 }
@@ -126,8 +177,49 @@ func TestConcurrentASN(t *testing.T) {
 	other := base("e2", ts(1), schema.EventSessionUse)
 	other.ASN = 16509
 	other.IP = "198.51.100.9"
+	back := base("e3", ts(2), schema.EventSessionUse)
+	dets := collect(t, []schema.Event{start, other, back})
+	if !hasRule(dets, IDConcurrentNet) {
+		t.Fatal(dets)
+	}
+}
+
+func TestConcurrentASNIdentityChange(t *testing.T) {
+	t.Parallel()
+	start := base("e1", ts(0), schema.EventSessionStart)
+	other := base("e2", ts(1), schema.EventSessionUse)
+	other.ASN = 16509
+	other.IP = "198.51.100.9"
+	other.DeviceID = "dev-attacker"
 	dets := collect(t, []schema.Event{start, other})
 	if !hasRule(dets, IDConcurrentNet) {
+		t.Fatal(dets)
+	}
+}
+
+func TestMobileHandoffIsNotConcurrent(t *testing.T) {
+	t.Parallel()
+	start := base("e1", ts(0), schema.EventSessionStart)
+	hop := base("e2", ts(1), schema.EventSessionUse)
+	hop.ASN = 21928
+	hop.IP = "192.0.2.81"
+	stay := base("e3", ts(20), schema.EventSessionUse)
+	stay.ASN = 21928
+	stay.IP = "192.0.2.81"
+	dets := collect(t, []schema.Event{start, hop, stay})
+	if hasRule(dets, IDConcurrentNet) {
+		t.Fatal(dets)
+	}
+}
+
+func TestSingleASNHopIsNotConcurrent(t *testing.T) {
+	t.Parallel()
+	start := base("e1", ts(0), schema.EventSessionStart)
+	other := base("e2", ts(1), schema.EventSessionUse)
+	other.ASN = 16509
+	other.IP = "198.51.100.9"
+	dets := collect(t, []schema.Event{start, other})
+	if hasRule(dets, IDConcurrentNet) {
 		t.Fatal(dets)
 	}
 }

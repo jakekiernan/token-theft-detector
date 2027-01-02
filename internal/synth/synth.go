@@ -127,10 +127,42 @@ func (g *generator) user(i int) string {
 	return fmt.Sprintf("user-%03d", i%g.opts.Users)
 }
 
+func (g *generator) jitter(limit time.Duration) time.Duration {
+	if limit <= 0 {
+		return 0
+	}
+	return time.Duration(g.rng.Int64N(int64(limit)))
+}
+
+func (g *generator) city(i int) city {
+	n := len(cities)
+	return cities[(i+g.rng.IntN(n))%n]
+}
+
+func (g *generator) farCity(home city) city {
+	away := cities[g.rng.IntN(len(cities))]
+	for n := 0; n < len(cities) && away.Name == home.Name; n++ {
+		away = cities[(n+1)%len(cities)]
+	}
+	if away.Name == home.Name {
+		away = cities[(indexOfCity(home)+3)%len(cities)]
+	}
+	return away
+}
+
+func indexOfCity(c city) int {
+	for i, item := range cities {
+		if item.Name == c.Name {
+			return i
+		}
+	}
+	return 0
+}
+
 func (g *generator) benign() {
 	for i := 0; i < g.opts.BenignSessions; i++ {
-		c := cities[i%len(cities)]
-		start := g.opts.Start.Add(time.Duration(i) * 3 * time.Minute)
+		c := g.city(i)
+		start := g.opts.Start.Add(time.Duration(i)*3*time.Minute + g.jitter(20*time.Second))
 		actor := g.user(i)
 		session := g.nextID("sess")
 		device := fmt.Sprintf("dev-%03d", i)
@@ -188,50 +220,55 @@ func (g *generator) sessionLife(start time.Time, actor, client, session, device,
 
 func (g *generator) falsePositiveBait() {
 	// Mobile handoff: ASN changes, device and UA stay put. Spaced inside the
-	// concurrency window so TTD-004 can false-positive.
+	// concurrency window so a naive TTD-004 would false-positive.
 	for i := 0; i < 10; i++ {
-		start := g.opts.Start.Add(6*time.Hour + time.Duration(i)*10*time.Minute)
+		start := g.opts.Start.Add(6*time.Hour + time.Duration(i)*10*time.Minute + g.jitter(15*time.Second))
 		actor := g.user(i + 3)
 		session := g.nextID("mob")
 		device := fmt.Sprintf("phone-%03d", i)
 		ua := "Mozilla/5.0 Mobile Safari/17.0"
-		c := cities[0]
+		c := g.city(i)
 		lat, lon := c.Lat, c.Lon
+		hop := 60*time.Second + g.jitter(50*time.Second)
+		nextASN := mobileASNs[(i+1)%len(mobileASNs)]
 		g.add(schema.Event{
 			Timestamp: start, EventType: schema.EventSessionStart, ActorID: actor, ClientID: "app-mobile",
-			SessionID: session, DeviceID: device, UserAgent: ua, IP: "192.0.2.80", ASN: mobileASNs[0],
+			SessionID: session, DeviceID: device, UserAgent: ua, IP: "192.0.2.80", ASN: mobileASNs[i%len(mobileASNs)],
 			Lat: &lat, Lon: &lon, City: c.Name, Country: c.Country, NetworkTags: []string{"mobile"},
 		})
 		lat2, lon2 := c.Lat+0.05, c.Lon+0.05
 		g.add(schema.Event{
-			Timestamp: start.Add(90 * time.Second), EventType: schema.EventSessionUse, ActorID: actor, ClientID: "app-mobile",
-			SessionID: session, DeviceID: device, UserAgent: ua, IP: "192.0.2.81", ASN: mobileASNs[1],
+			Timestamp: start.Add(hop), EventType: schema.EventSessionUse, ActorID: actor, ClientID: "app-mobile",
+			SessionID: session, DeviceID: device, UserAgent: ua, IP: "192.0.2.81", ASN: nextASN,
 			Lat: &lat2, Lon: &lon2, City: c.Name, Country: c.Country, NetworkTags: []string{"mobile"},
 		})
 		g.add(schema.Event{
 			Timestamp: start.Add(40 * time.Minute), EventType: schema.EventLogout, ActorID: actor, ClientID: "app-mobile",
-			SessionID: session, DeviceID: device, UserAgent: ua, IP: "192.0.2.81", ASN: mobileASNs[1],
+			SessionID: session, DeviceID: device, UserAgent: ua, IP: "192.0.2.81", ASN: nextASN,
 			Lat: &lat2, Lon: &lon2, City: c.Name, Country: c.Country, NetworkTags: []string{"mobile"},
 		})
 	}
 
-	// VPN egress jump: same device, continent-scale geo change.
+	// VPN egress jump: same device, continent-scale geo change, then the
+	// session stays on the VPN egress.
 	for i := 0; i < 6; i++ {
-		start := g.opts.Start.Add(8*time.Hour + time.Duration(i)*12*time.Minute)
+		start := g.opts.Start.Add(8*time.Hour + time.Duration(i)*12*time.Minute + g.jitter(15*time.Second))
 		actor := g.user(i + 7)
 		session := g.nextID("vpn")
 		device := fmt.Sprintf("laptop-%03d", i)
 		ua := "Mozilla/5.0 Chrome/120.0.0.0"
-		home, vpn := cities[0], cities[4]
+		home := g.city(i)
+		vpn := g.farCity(home)
+		hop := 90*time.Second + g.jitter(40*time.Second)
 		lat, lon := home.Lat, home.Lon
 		g.add(schema.Event{
 			Timestamp: start, EventType: schema.EventSessionStart, ActorID: actor, ClientID: "app-web",
 			SessionID: session, DeviceID: device, UserAgent: ua, IP: "192.0.2.90", ASN: home.ASN,
-			Lat: &lat, Lon: &lon, City: home.Name, Country: home.Country,
+			Lat: &lat, Lon: &lon, City: home.Name, Country: home.Country, NetworkTags: []string{"vpn"},
 		})
 		lat2, lon2 := vpn.Lat, vpn.Lon
 		g.add(schema.Event{
-			Timestamp: start.Add(2 * time.Minute), EventType: schema.EventSessionUse, ActorID: actor, ClientID: "app-web",
+			Timestamp: start.Add(hop), EventType: schema.EventSessionUse, ActorID: actor, ClientID: "app-web",
 			SessionID: session, DeviceID: device, UserAgent: ua, IP: "203.0.113.40", ASN: vpn.ASN,
 			Lat: &lat2, Lon: &lon2, City: vpn.Name, Country: vpn.Country, NetworkTags: []string{"vpn"},
 		})
@@ -336,10 +373,11 @@ func (g *generator) attackReplay(i int) {
 }
 
 func (g *generator) attackTravel(i int) {
-	start := g.opts.Start.Add(18*time.Hour + time.Duration(i)*12*time.Minute)
+	start := g.opts.Start.Add(18*time.Hour + time.Duration(i)*12*time.Minute + g.jitter(10*time.Second))
 	actor := g.user(i + 2)
 	session := g.nextID("atk-sess")
-	home, away := cities[0], cities[4]
+	home := g.city(i)
+	away := g.farCity(home)
 	device := "travel-device"
 	ua := "Mozilla/5.0 Chrome/120.0.0.0"
 	lat, lon := home.Lat, home.Lon
@@ -355,17 +393,24 @@ func (g *generator) attackTravel(i int) {
 		SessionID: session, DeviceID: device, UserAgent: ua, IP: "203.0.113.90", ASN: away.ASN,
 		Lat: &lat2, Lon: &lon2, City: away.Name, Country: away.Country,
 	})
+	// Victim is still active at the origin. A VPN hop would stay on the distant egress.
+	returnAt := travelAt.Add(2 * time.Minute)
+	g.add(schema.Event{
+		Timestamp: returnAt, EventType: schema.EventSessionUse, ActorID: actor, ClientID: "app-web",
+		SessionID: session, DeviceID: device, UserAgent: ua, IP: "192.0.2.44", ASN: home.ASN,
+		Lat: &lat, Lon: &lon, City: home.Name, Country: home.Country,
+	})
 	g.labels = append(g.labels, Label{
 		ID: g.nextID("lbl"), RuleID: "TTD-003", SubjectType: "session", SubjectID: session,
-		Start: travelAt.Add(-time.Minute), End: travelAt.Add(time.Minute),
+		Start: travelAt.Add(-time.Minute), End: returnAt.Add(time.Minute),
 	})
 }
 
 func (g *generator) attackConcurrent(i int) {
-	start := g.opts.Start.Add(20*time.Hour + time.Duration(i)*10*time.Minute)
+	start := g.opts.Start.Add(20*time.Hour + time.Duration(i)*10*time.Minute + g.jitter(10*time.Second))
 	actor := g.user(i + 4)
 	session := g.nextID("atk-sess")
-	c := cities[2]
+	c := g.city(i + 2)
 	lat, lon := c.Lat, c.Lon
 	device := "conc-device"
 	ua := "Mozilla/5.0 Chrome/120.0.0.0"
@@ -380,9 +425,16 @@ func (g *generator) attackConcurrent(i int) {
 		SessionID: session, DeviceID: device, UserAgent: ua, IP: "203.0.113.10", ASN: 2856,
 		Lat: &lat, Lon: &lon, City: c.Name, Country: c.Country,
 	})
+	// Origin network is still in use. A handoff would stay on the new ASN.
+	returnAt := concAt.Add(45 * time.Second)
+	g.add(schema.Event{
+		Timestamp: returnAt, EventType: schema.EventSessionUse, ActorID: actor, ClientID: "app-web",
+		SessionID: session, DeviceID: device, UserAgent: ua, IP: "198.51.100.10", ASN: 16509,
+		Lat: &lat, Lon: &lon, City: c.Name, Country: c.Country,
+	})
 	g.labels = append(g.labels, Label{
 		ID: g.nextID("lbl"), RuleID: "TTD-004", SubjectType: "session", SubjectID: session,
-		Start: concAt.Add(-time.Minute), End: concAt.Add(time.Minute),
+		Start: concAt.Add(-time.Minute), End: returnAt.Add(time.Minute),
 	})
 }
 
