@@ -129,6 +129,34 @@ type Store struct {
 	clients  map[string]*Client
 	Stats    Stats
 	db       *sql.DB
+	pending  pendingWrites
+}
+
+// pendingWrites holds the IDs changed since the last successful flush. true
+// means upsert and false means delete.
+type pendingWrites struct {
+	sessions map[string]bool
+	families map[string]bool
+	clients  map[string]bool
+}
+
+func newPending() pendingWrites {
+	return pendingWrites{
+		sessions: make(map[string]bool),
+		families: make(map[string]bool),
+		clients:  make(map[string]bool),
+	}
+}
+
+func (p pendingWrites) empty() bool {
+	return len(p.sessions)+len(p.families)+len(p.clients) == 0
+}
+
+// mark records a change. Memory-only stores skip it because they never flush.
+func (s *Store) mark(set map[string]bool, id string, live bool) {
+	if s.db != nil {
+		set[id] = live
+	}
 }
 
 // New applies default bounds to any zero field in cfg.
@@ -138,6 +166,7 @@ func New(cfg Config) *Store {
 		sessions: make(map[string]*Session),
 		families: make(map[string]*Family),
 		clients:  make(map[string]*Client),
+		pending:  newPending(),
 	}
 }
 
@@ -165,11 +194,14 @@ func (s *Store) Client(id string) *Client {
 	return s.clients[id]
 }
 
-// EnsureSession returns the session, creating it if needed. Caps may evict the oldest entry.
+// EnsureSession returns the session, creating it if needed. Caps may evict the
+// oldest entry. Every Ensure method marks the row for the next flush, so change
+// a returned value only between its Ensure call and that flush.
 func (s *Store) EnsureSession(id, actor, client string, now time.Time) *Session {
 	if id == "" {
 		return nil
 	}
+	s.mark(s.pending.sessions, id, true)
 	if sess := s.sessions[id]; sess != nil {
 		sess.LastSeen = now
 		return sess
@@ -191,6 +223,7 @@ func (s *Store) EnsureFamily(id, actor, client, session string, now time.Time) *
 	if id == "" {
 		return nil
 	}
+	s.mark(s.pending.families, id, true)
 	if fam := s.families[id]; fam != nil {
 		fam.LastSeen = now
 		return fam
@@ -212,6 +245,7 @@ func (s *Store) EnsureClient(id string, now time.Time) *Client {
 	if id == "" {
 		return nil
 	}
+	s.mark(s.pending.clients, id, true)
 	if c := s.clients[id]; c != nil {
 		c.LastSeen = now
 		return c
@@ -291,18 +325,21 @@ func (s *Store) EvictExpired(now time.Time) {
 	for id, sess := range s.sessions {
 		if now.Sub(sess.LastSeen) > s.cfg.SessionTTL {
 			delete(s.sessions, id)
+			s.mark(s.pending.sessions, id, false)
 			s.Stats.EvictedSessions++
 		}
 	}
 	for id, fam := range s.families {
 		if now.Sub(fam.LastSeen) > s.cfg.FamilyTTL {
 			delete(s.families, id)
+			s.mark(s.pending.families, id, false)
 			s.Stats.EvictedFamilies++
 		}
 	}
 	for id, c := range s.clients {
 		if now.Sub(c.LastSeen) > s.cfg.ClientTTL {
 			delete(s.clients, id)
+			s.mark(s.pending.clients, id, false)
 			s.Stats.EvictedClients++
 		}
 	}
@@ -340,6 +377,7 @@ func (s *Store) dropOldestSession() {
 	}
 	if oldestID != "" {
 		delete(s.sessions, oldestID)
+		s.mark(s.pending.sessions, oldestID, false)
 		s.Stats.EvictedSessions++
 	}
 }
@@ -355,6 +393,7 @@ func (s *Store) dropOldestFamily() {
 	}
 	if oldestID != "" {
 		delete(s.families, oldestID)
+		s.mark(s.pending.families, oldestID, false)
 		s.Stats.EvictedFamilies++
 	}
 }
@@ -370,6 +409,7 @@ func (s *Store) dropOldestClient() {
 	}
 	if oldestID != "" {
 		delete(s.clients, oldestID)
+		s.mark(s.pending.clients, oldestID, false)
 		s.Stats.EvictedClients++
 	}
 }
@@ -379,9 +419,9 @@ func (s *Store) Counts() (sessions, families, clients int) {
 	return len(s.sessions), len(s.families), len(s.clients)
 }
 
-// Flush writes the working set to SQLite. Memory-only stores ignore it.
+// Flush writes rows changed since the last flush. Memory-only stores ignore it.
 func (s *Store) Flush() error {
-	if s.db == nil {
+	if s.db == nil || s.pending.empty() {
 		return nil
 	}
 	return s.persist()

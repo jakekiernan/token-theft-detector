@@ -346,7 +346,13 @@ func (g *generator) attackReuse(i int) {
 	g.add(tokenEvent(start.Add(6*time.Minute), actor, "app-web", session, fam, r1, r0, schema.EventTokenRefresh, ip, c, device, ua))
 	reuseAt := start.Add(9 * time.Minute)
 	// Keep device, UA, and ASN stable so this incident scores TTD-001 only.
-	g.add(tokenEvent(reuseAt, actor, "app-web", session, fam, r0, r0, schema.EventTokenRefresh, ip, c, device, ua))
+	// An IdP with reuse detection logs the retired token alone. One without it
+	// accepts the token and mints another, which is the more damaging case.
+	minted := r0
+	if i%2 == 1 {
+		minted = r1 + "-replayed"
+	}
+	g.add(tokenEvent(reuseAt, actor, "app-web", session, fam, minted, r0, schema.EventTokenRefresh, ip, c, device, ua))
 	g.labels = append(g.labels, Label{
 		ID: g.nextID("lbl"), RuleID: "TTD-001", SubjectType: "family", SubjectID: fam,
 		Start: reuseAt.Add(-time.Minute), End: reuseAt.Add(time.Minute),

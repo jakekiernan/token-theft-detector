@@ -22,6 +22,9 @@ import (
 	"github.com/jakekiernan/token-theft-detector/internal/synth"
 )
 
+// pushRetryInterval is how often serve retries SETs a receiver did not accept.
+const pushRetryInterval = 10 * time.Second
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -63,7 +66,7 @@ Usage:
   ttd detect  --in FILE --format FMT [--state FILE] [--key PEM] [--receiver URL] [--ssf URL --token TOKEN] [--json]
   ttd stream  --format FMT [--in FILE] [--state FILE] [--key PEM] [--receiver URL] [--ssf URL --token TOKEN]
   ttd eval    --in FILE --labels FILE --format FMT
-  ttd serve   --listen ADDR --key PEM --token TOKEN [--iss URL] [--aud URL]
+  ttd serve   --listen ADDR --key PEM --token TOKEN [--iss URL] [--aud URL] [--stream-state FILE]
   ttd keygen  --out DIR
   ttd rules
 `)
@@ -116,7 +119,7 @@ func cmdRules() error {
 	return enc.Encode(detect.Catalog())
 }
 
-func cmdDetect(args []string, stream bool) error {
+func cmdDetect(args []string, stream bool) (retErr error) {
 	fs := flag.NewFlagSet("detect", flag.ContinueOnError)
 	in := fs.String("in", "", "input JSONL file (stream defaults to stdin)")
 	format := fs.String("format", "normalized", "normalized, okta, or entra")
@@ -151,7 +154,12 @@ func cmdDetect(args []string, stream bool) error {
 	} else {
 		engine = detect.NewEngine(cfg)
 	}
-	defer func() { _ = engine.Close() }()
+	defer func() {
+		// A failed final write means a restart loses lineage, so it is an error.
+		if closeErr := engine.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("save state: %w", closeErr)
+		}
+	}()
 
 	var signer *ssf.TransmitterConfig
 	if *keyPath != "" {
@@ -216,6 +224,9 @@ func cmdDetect(args []string, stream bool) error {
 	}
 	fmt.Fprintf(os.Stderr, "events=%d detections=%d parse_errors=%d skew_rejects=%d duplicate_ids=%d evicted_sessions=%d\n",
 		result.Events, len(result.Detections), len(result.Errors), result.Stats.RejectedSkew, result.Stats.DuplicateIDs, result.Stats.EvictedSessions)
+	if n := result.Stats.FlushErrors; n > 0 {
+		fmt.Fprintf(os.Stderr, "warning: %d state writes failed during the run; last error: %v\n", n, engine.FlushErr())
+	}
 	return nil
 }
 
@@ -253,6 +264,7 @@ func cmdServe(args []string) error {
 	issuer := fs.String("iss", "", "issuer URL; default is http://LISTEN")
 	audience := fs.String("aud", "https://token-theft-detector.example/receiver", "SET audience")
 	allowNonLoopback := fs.Bool("allow-non-loopback", false, "permit binding outside loopback")
+	streamState := fs.String("stream-state", "", "file that keeps streams and undelivered SETs across restarts")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -273,10 +285,16 @@ func cmdServe(args []string) error {
 		KID:         "ttd-demo",
 		Key:         key,
 		BearerToken: *token,
+		StatePath:   *streamState,
 	})
 	if err != nil {
 		return err
 	}
+	go func() {
+		for range time.Tick(pushRetryInterval) {
+			tr.RetryPending()
+		}
+	}()
 	fmt.Fprintf(os.Stderr, "ssf transmitter listening on %s issuer=%s\n", *listen, iss)
 	return ssf.ListenAndServeTransmitter(*listen, tr.Handler(), *allowNonLoopback)
 }

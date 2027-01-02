@@ -195,74 +195,101 @@ func (s *Store) loadClients() error {
 	return rows.Err()
 }
 
+// persist writes pending rows in one transaction. A failed commit keeps them
+// pending, so the next flush retries the same rows.
 func (s *Store) persist() error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM sessions`); err != nil {
+	for id, live := range s.pending.sessions {
+		if err := s.persistSession(tx, id, live); err != nil {
+			return err
+		}
+	}
+	for id, live := range s.pending.families {
+		if err := s.persistFamily(tx, id, live); err != nil {
+			return err
+		}
+	}
+	for id, live := range s.pending.clients {
+		if err := s.persistClient(tx, id, live); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM families`); err != nil {
+	s.pending = newPending()
+	return nil
+}
+
+func (s *Store) persistSession(tx *sql.Tx, id string, live bool) error {
+	sess := s.sessions[id]
+	if !live || sess == nil {
+		_, err := tx.Exec(`DELETE FROM sessions WHERE id = ?`, id)
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM clients`); err != nil {
+	established, err := json.Marshal(sess.Established)
+	if err != nil {
 		return err
 	}
-	for _, sess := range s.sessions {
-		established, err := json.Marshal(sess.Established)
-		if err != nil {
-			return err
-		}
-		last, err := json.Marshal(sess.Last)
-		if err != nil {
-			return err
-		}
-		obs, err := json.Marshal(sess.Observations)
-		if err != nil {
-			return err
-		}
-		fired := make([]string, 0, len(sess.Fired))
-		for id := range sess.Fired {
-			fired = append(fired, id)
-		}
-		firedJSON, err := json.Marshal(fired)
-		if err != nil {
-			return err
-		}
-		revoked := ""
-		if !sess.RevokedAt.IsZero() {
-			revoked = sess.RevokedAt.UTC().Format(time.RFC3339Nano)
-		}
-		if _, err := tx.Exec(`INSERT INTO sessions (id, actor_id, client_id, established, last, observations, revoked_at, last_seen, fired) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			sess.ID, sess.ActorID, sess.ClientID, string(established), string(last), string(obs), revoked, sess.LastSeen.UTC().Format(time.RFC3339Nano), string(firedJSON)); err != nil {
-			return err
-		}
+	last, err := json.Marshal(sess.Last)
+	if err != nil {
+		return err
 	}
-	for _, fam := range s.families {
-		retired, err := json.Marshal(fam.Retired)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO families (id, actor_id, client_id, session_id, current, retired, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			fam.ID, fam.ActorID, fam.ClientID, fam.SessionID, fam.Current, string(retired), fam.LastSeen.UTC().Format(time.RFC3339Nano)); err != nil {
-			return err
-		}
+	obs, err := json.Marshal(sess.Observations)
+	if err != nil {
+		return err
 	}
-	for _, c := range s.clients {
-		mints, err := json.Marshal(c.Mints)
-		if err != nil {
-			return err
-		}
-		burst := 0
-		if c.BurstOpen {
-			burst = 1
-		}
-		if _, err := tx.Exec(`INSERT INTO clients (id, mints, last_seen, burst_open) VALUES (?, ?, ?, ?)`,
-			c.ID, string(mints), c.LastSeen.UTC().Format(time.RFC3339Nano), burst); err != nil {
-			return err
-		}
+	fired := make([]string, 0, len(sess.Fired))
+	for rule := range sess.Fired {
+		fired = append(fired, rule)
 	}
-	return tx.Commit()
+	firedJSON, err := json.Marshal(fired)
+	if err != nil {
+		return err
+	}
+	revoked := ""
+	if !sess.RevokedAt.IsZero() {
+		revoked = sess.RevokedAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err = tx.Exec(`INSERT OR REPLACE INTO sessions (id, actor_id, client_id, established, last, observations, revoked_at, last_seen, fired) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.ActorID, sess.ClientID, string(established), string(last), string(obs), revoked, sess.LastSeen.UTC().Format(time.RFC3339Nano), string(firedJSON))
+	return err
+}
+
+func (s *Store) persistFamily(tx *sql.Tx, id string, live bool) error {
+	fam := s.families[id]
+	if !live || fam == nil {
+		_, err := tx.Exec(`DELETE FROM families WHERE id = ?`, id)
+		return err
+	}
+	retired, err := json.Marshal(fam.Retired)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT OR REPLACE INTO families (id, actor_id, client_id, session_id, current, retired, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		fam.ID, fam.ActorID, fam.ClientID, fam.SessionID, fam.Current, string(retired), fam.LastSeen.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) persistClient(tx *sql.Tx, id string, live bool) error {
+	c := s.clients[id]
+	if !live || c == nil {
+		_, err := tx.Exec(`DELETE FROM clients WHERE id = ?`, id)
+		return err
+	}
+	mints, err := json.Marshal(c.Mints)
+	if err != nil {
+		return err
+	}
+	burst := 0
+	if c.BurstOpen {
+		burst = 1
+	}
+	_, err = tx.Exec(`INSERT OR REPLACE INTO clients (id, mints, last_seen, burst_open) VALUES (?, ?, ?, ?)`,
+		c.ID, string(mints), c.LastSeen.UTC().Format(time.RFC3339Nano), burst)
+	return err
 }

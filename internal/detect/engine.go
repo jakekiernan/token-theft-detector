@@ -17,6 +17,7 @@ type Engine struct {
 	seenIDs      map[string]time.Time
 	useWallClock bool
 	now          func() time.Time
+	flushErr     error
 	Stats        Stats
 }
 
@@ -29,6 +30,7 @@ type Stats struct {
 	EvictedSessions int
 	EvictedFamilies int
 	EvictedClients  int
+	FlushErrors     int
 }
 
 // NewEngine fills zero tunables from DefaultConfig and uses an in-memory store.
@@ -82,10 +84,26 @@ func (e *Engine) Close() error {
 	return e.store.Close()
 }
 
-// EnableWallClock rejects timestamps too far ahead of the process clock.
-// Batch mode leaves this off so historical logs remain usable; stream mode
-// turns it on so a single far-future event cannot wipe TTL state.
+// EnableWallClock rejects timestamps too far ahead of the process clock, so a
+// single far-future event cannot wipe TTL state. It replaces the watermark
+// check: a quiet feed may resume days later, and measuring that gap against the
+// last event would reject everything that follows. Historical logs are in the
+// past, so they still pass.
 func (e *Engine) EnableWallClock() { e.useWallClock = true }
+
+// RejectFuture reports whether ts is too far ahead of the process clock and
+// counts it. Stream mode calls it before the reorder buffer, whose watermark a
+// far-future event would otherwise push forward.
+func (e *Engine) RejectFuture(ts time.Time) bool {
+	if !e.aheadOfClock(ts) {
+		return false
+	}
+	e.Stats.RejectedSkew++
+	return true
+}
+
+// FlushErr returns the most recent state persistence error, or nil.
+func (e *Engine) FlushErr() error { return e.flushErr }
 
 // Config returns the engine configuration.
 func (e *Engine) Config() Config { return e.cfg }
@@ -119,7 +137,12 @@ func (e *Engine) Process(ev schema.Event) []Detection {
 	out = append(out, e.detectSessionSignals(ev)...)
 	out = append(out, e.detectMintBurst(ev)...)
 	e.applyLifecycle(ev)
-	_ = e.store.Flush()
+	// Detection continues on a failed write. The rows stay dirty, so the next
+	// flush retries them; the count and last error are reported to the caller.
+	e.flushErr = e.store.Flush()
+	if e.flushErr != nil {
+		e.Stats.FlushErrors++
+	}
 
 	st := e.store.Stats
 	e.Stats.EvictedSessions = st.EvictedSessions
@@ -129,16 +152,17 @@ func (e *Engine) Process(ev schema.Event) []Detection {
 }
 
 func (e *Engine) rejectSkew(ts time.Time) bool {
-	if e.useWallClock && ts.After(e.now().Add(e.cfg.MaxFutureSkew)) {
-		return true
+	if e.useWallClock {
+		return e.aheadOfClock(ts)
 	}
 	if e.watermark.IsZero() {
 		return false
 	}
-	if ts.After(e.watermark.Add(e.cfg.MaxFutureSkew)) {
-		return true
-	}
-	return false
+	return ts.After(e.watermark.Add(e.cfg.MaxFutureSkew))
+}
+
+func (e *Engine) aheadOfClock(ts time.Time) bool {
+	return e.useWallClock && ts.After(e.now().Add(e.cfg.MaxFutureSkew))
 }
 
 func (e *Engine) pruneSeen(now time.Time) {
@@ -161,18 +185,17 @@ func (e *Engine) detectRefreshReuse(ev schema.Event) []Detection {
 		return nil
 	}
 	familyID := ev.TokenFamilyID
-	presented := ev.RefreshTokenID
-	if presented == "" {
-		presented = ev.ParentRefreshTokenID
-	}
-	if familyID == "" || presented == "" {
+	if familyID == "" {
 		return nil
 	}
 	fam := e.store.Family(familyID)
 	if fam == nil {
 		return nil
 	}
-	if !state.IsRetired(fam, presented) {
+	// The parent is the token the client presented. An IdP that does not detect
+	// reuse accepts a retired parent and mints a new token, so checking only the
+	// new ID would miss the replay that succeeded.
+	if !state.IsRetired(fam, ev.ParentRefreshTokenID) && !state.IsRetired(fam, ev.RefreshTokenID) {
 		return nil
 	}
 	if e.cfg.ReuseGrace > 0 && !fam.LastSeen.IsZero() && ev.Timestamp.Sub(fam.LastSeen) <= e.cfg.ReuseGrace {
