@@ -36,6 +36,9 @@ func BatchReader(r io.Reader, format adapter.Format, engine *detect.Engine) (Run
 	if err != nil {
 		return RunResult{}, err
 	}
+	// Input is sorted below, so only the process clock matters for skew. The
+	// watermark check would drop everything after a quiet day in the log.
+	engine.EnableWallClock()
 	events := parsed.Events
 	sort.SliceStable(events, func(i, j int) bool {
 		if events[i].Timestamp.Equal(events[j].Timestamp) {
@@ -83,6 +86,9 @@ func Stream(r io.Reader, format adapter.Format, engine *detect.Engine, emit func
 			continue
 		}
 		result.Events++
+		if engine.RejectFuture(ev.Timestamp) {
+			continue
+		}
 		for _, ready := range reorder.Push(ev) {
 			if err := processEmit(engine, ready, emit, &result); err != nil {
 				return result, err

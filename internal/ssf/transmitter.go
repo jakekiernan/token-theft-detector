@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -43,7 +44,10 @@ type ServerConfig struct {
 	DefaultSubjects   string
 	AllowRemotePush   bool
 	MinVerifyInterval time.Duration
-	Now               func() time.Time
+	// StatePath keeps streams and undelivered SETs across restarts. The file
+	// holds receiver authorization headers, so it is written mode 0600.
+	StatePath string
+	Now       func() time.Time
 }
 
 // Transmitter is an OpenID SSF 1.0 transmitter: discovery, JWKS, stream
@@ -69,6 +73,9 @@ type stream struct {
 	Queue           []queuedSET
 	LastVerify      time.Time
 	LastActivity    time.Time
+
+	// sending is true while one goroutine drains Queue to a push receiver.
+	sending bool
 }
 
 type delivery struct {
@@ -133,9 +140,13 @@ func NewTransmitter(cfg ServerConfig) (*Transmitter, error) {
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
+	streams, err := loadStreams(cfg.StatePath)
+	if err != nil {
+		return nil, err
+	}
 	return &Transmitter{
 		cfg:     cfg,
-		streams: make(map[string]*stream),
+		streams: streams,
 		client: &http.Client{
 			Timeout: 5 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -164,17 +175,81 @@ func (t *Transmitter) Handler() http.Handler {
 	return mux
 }
 
-// PublishDetection signs a CAEP SET and delivers it on every matching enabled stream.
+// PublishDetection signs a CAEP SET and queues it on every matching stream, then
+// pushes outside the lock so a slow receiver cannot stall the others. A SET that
+// a receiver does not accept stays queued for RetryPending, so nil means the SET
+// was accepted for delivery, not that every receiver has it.
 func (t *Transmitter) PublishDetection(d detect.Detection) error {
+	targets, err := t.queueDetection(d)
+	for _, id := range targets {
+		if drainErr := t.drain(id); drainErr != nil {
+			slog.Warn("push delivery failed; SET kept for retry", "stream_id", id, "err", drainErr)
+		}
+	}
+	return err
+}
+
+// RetryPending pushes SETs that an earlier delivery left queued.
+func (t *Transmitter) RetryPending() {
+	t.mu.Lock()
+	ids := make([]string, 0, len(t.streams))
+	for id, st := range t.streams {
+		if len(st.Queue) > 0 && st.Delivery.Method == MethodPush {
+			ids = append(ids, id)
+		}
+	}
+	t.mu.Unlock()
+	for _, id := range ids {
+		if err := t.drain(id); err != nil {
+			slog.Warn("push retry failed; SET kept", "stream_id", id, "err", err)
+		}
+	}
+}
+
+// drain pushes a stream's queue in order and stops at the first failure. Only
+// one goroutine drains a stream at a time; a SET queued meanwhile is picked up
+// by that goroutine's loop.
+func (t *Transmitter) drain(id string) error {
+	t.mu.Lock()
+	st := t.streams[id]
+	if st == nil || st.sending {
+		t.mu.Unlock()
+		return nil
+	}
+	st.sending = true
+	defer func() {
+		st.sending = false
+		t.saveLocked()
+		t.mu.Unlock()
+	}()
+	for t.streams[id] == st && st.Status == statusEnabled && st.Delivery.Method == MethodPush && len(st.Queue) > 0 {
+		item, del := st.Queue[0], st.Delivery
+		t.mu.Unlock()
+		err := t.push(del, item.Token)
+		t.mu.Lock()
+		if err != nil {
+			return err
+		}
+		// The cap or a status change may have dropped the item during the push.
+		if len(st.Queue) > 0 && st.Queue[0].JTI == item.JTI {
+			st.Queue = st.Queue[1:]
+		}
+	}
+	return nil
+}
+
+func (t *Transmitter) queueDetection(d detect.Detection) ([]string, error) {
 	sub := DetectionSubject(t.cfg.Issuer, d.ActorID, d.SessionID, d.ClientID)
 	eventURI, _, err := caepPayload(d)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	defer t.saveLocked()
+	var targets []string
 	var first error
-	for _, st := range t.streams {
+	for id, st := range t.streams {
 		if !eventAllowed(st, eventURI) || !subjectAllowed(t.cfg.DefaultSubjects, st, sub) {
 			continue
 		}
@@ -182,13 +257,17 @@ func (t *Transmitter) PublishDetection(d detect.Detection) error {
 			Issuer: t.cfg.Issuer, Audience: st.Audience, KID: t.cfg.KID, Key: t.cfg.Key, Now: t.cfg.Now,
 		}, d)
 		if err != nil {
-			return err
+			return targets, err
 		}
-		if err := t.enqueueLocked(st, tok); err != nil && first == nil {
-			first = err
+		if err := t.enqueueLocked(st, tok); err != nil {
+			if first == nil {
+				first = err
+			}
+			continue
 		}
+		targets = append(targets, id)
 	}
-	return first
+	return targets, first
 }
 
 func (t *Transmitter) handleMetadata(w http.ResponseWriter, req *http.Request) {
@@ -280,8 +359,10 @@ func (t *Transmitter) createStream(w http.ResponseWriter, req *http.Request) {
 	}
 	t.mu.Lock()
 	t.streams[id] = st
+	t.saveLocked()
+	created := t.publicConfig(st)
 	t.mu.Unlock()
-	writeJSON(w, http.StatusCreated, t.publicConfig(st))
+	writeJSON(w, http.StatusCreated, created)
 }
 
 func (t *Transmitter) readStream(w http.ResponseWriter, req *http.Request) {
@@ -364,6 +445,7 @@ func (t *Transmitter) updateStream(w http.ResponseWriter, req *http.Request, rep
 		st.Delivery.EndpointURL = strings.TrimRight(t.cfg.Issuer, "/") + "/ssf/poll/" + st.ID
 	}
 	st.LastActivity = t.cfg.Now()
+	t.saveLocked()
 	writeJSON(w, http.StatusOK, t.publicConfig(st))
 }
 
@@ -380,6 +462,7 @@ func (t *Transmitter) deleteStream(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	delete(t.streams, id)
+	t.saveLocked()
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -418,24 +501,17 @@ func (t *Transmitter) handleStatus(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		prev := st.Status
 		st.Status = in.Status
 		st.Reason = in.Reason
 		st.LastActivity = t.cfg.Now()
 		if in.Status == statusDisabled {
 			st.Queue = nil
 		}
-		held := append([]queuedSET(nil), st.Queue...)
+		t.saveLocked()
 		t.mu.Unlock()
-		if prev == statusPaused && in.Status == statusEnabled && st.Delivery.Method == MethodPush {
-			for _, item := range held {
-				_ = t.push(st.Delivery, item.Token)
-			}
-			t.mu.Lock()
-			if cur := t.streams[st.ID]; cur != nil {
-				cur.Queue = nil
-			}
-			t.mu.Unlock()
+		// Resuming sends what was held. drain does nothing unless enabled.
+		if err := t.drain(in.StreamID); err != nil {
+			slog.Warn("push after resume failed; SETs kept for retry", "stream_id", in.StreamID, "err", err)
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"stream_id": in.StreamID, "status": in.Status, "reason": in.Reason})
 	default:
@@ -471,6 +547,7 @@ func (t *Transmitter) handleAddSubject(w http.ResponseWriter, req *http.Request)
 	st.Subjects = appendUnique(st.Subjects, sub)
 	st.Removed = removeMatch(st.Removed, sub)
 	st.LastActivity = t.cfg.Now()
+	t.saveLocked()
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 }
@@ -503,6 +580,7 @@ func (t *Transmitter) handleRemoveSubject(w http.ResponseWriter, req *http.Reque
 	st.Removed = appendUnique(st.Removed, sub)
 	st.Subjects = removeMatch(st.Subjects, sub)
 	st.LastActivity = t.cfg.Now()
+	t.saveLocked()
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -542,7 +620,11 @@ func (t *Transmitter) handleVerify(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	err = t.enqueueLocked(st, tok)
+	t.saveLocked()
 	t.mu.Unlock()
+	if err == nil {
+		err = t.drain(in.StreamID)
+	}
 	if err != nil {
 		http.Error(w, "delivery", http.StatusBadGateway)
 		return
@@ -588,6 +670,9 @@ func (t *Transmitter) handlePoll(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	st.Queue = kept
+	if len(acked) > 0 {
+		t.saveLocked()
+	}
 	limit := len(st.Queue)
 	if in.MaxEvents != nil && *in.MaxEvents < limit {
 		limit = *in.MaxEvents
@@ -622,24 +707,17 @@ func (t *Transmitter) handlePublish(w http.ResponseWriter, req *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
+// enqueueLocked queues a SET for poll, or for drain on a push stream.
 func (t *Transmitter) enqueueLocked(st *stream, tok string) error {
 	claims, err := Verify(tok, ReceiverConfig{Issuer: t.cfg.Issuer, Audience: st.Audience, Key: t.cfg.Public, Now: t.cfg.Now})
 	if err != nil {
 		return err
 	}
-	item := queuedSET{JTI: claims.JWTID, Token: tok}
-	switch st.Status {
-	case statusDisabled:
-		return nil
-	case statusPaused:
-		st.Queue = appendCap(st.Queue, item)
+	if st.Status == statusDisabled {
 		return nil
 	}
-	if st.Delivery.Method == MethodPoll {
-		st.Queue = appendCap(st.Queue, item)
-		return nil
-	}
-	return t.push(st.Delivery, tok)
+	st.Queue = appendCap(st.Queue, queuedSET{JTI: claims.JWTID, Token: tok})
+	return nil
 }
 
 func (t *Transmitter) signControlLocked(st *stream, eventURI string, payload map[string]any) (string, error) {

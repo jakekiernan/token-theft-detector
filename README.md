@@ -54,6 +54,8 @@ overall  41   0   0      1.000   1.000
 
 Seeds 7 and 99 produce different event streams and the same precision and recall. The generator previously ignored `--seed`, so those checks used to replay seed 42.
 
+The rules and the generator were written together, so a perfect score shows that the rules catch the attacks this repo describes. It does not predict results on a real tenant. Half of the TTD-001 attacks model an IdP that accepts the retired token and mints a new one.
+
 `go test -race -coverprofile=coverage.out ./...` reported 66.0% statement coverage.
 
 ## False positives
@@ -65,7 +67,7 @@ Token lineage is the strong signal when the IdP logs rotation. Geo and ASN are n
 - **CGNAT.** Many users share one address. TTD-004 keys off session ID and ASN, not shared IP. An attacker who stays on the same ASN will not trip it.
 - **One-shot theft.** A stolen session used once from another continent, or once from another ASN, with the same device and user agent and no later origin activity, will not fire TTD-003 or TTD-004. That is the recall tradeoff for ignoring VPN hops and mobile handoffs.
 - **Refresh retries.** A client retrying a rotated refresh token after a lost response looks like theft. `reuse_grace` can hide immediate retries. Default is zero: a grace window is also a replay window.
-- **Skew and order.** TTD-005 ignores use within two minutes of revocation. Batch sorts by timestamp. Stream holds a two-minute reorder buffer and, in stream mode, drops timestamps more than 24 hours ahead of the process clock.
+- **Skew and order.** TTD-005 ignores use within two minutes of revocation. Batch sorts by timestamp. Stream holds a two-minute reorder buffer. Both modes drop timestamps more than 24 hours ahead of the process clock, and a quiet period of any length does not count as skew.
 
 In-memory runs use a 24 hour session TTL. `--state` defaults session and family TTL to 168 hours so a restart can still see a slow reuse. The default dataset runs longer than 24 hours, so an in-memory run reports evictions. A late reuse after eviction is a miss.
 
@@ -94,7 +96,9 @@ Batch sorts a file, then runs the engine. Stream reads lines, applies the reorde
 
 A detection becomes an RFC 8417 SET (`alg=ES256`, `typ=secevent+jwt`) with CAEP `session-revoked`, or `token-claims-change` for TTD-006. `sub_id` is an RFC 9493 complex subject. The transmitter publishes SSF 1.0 metadata, JWKS, stream create/read/update/delete, status, subjects, and verification. Delivery is RFC 8935 push or RFC 8936 poll. The receiver checks signature, type, issuer, audience, and required claims.
 
-`--state` opens a SQLite file in WAL mode and writes session baselines and refresh-token family lineage after each event.
+`--state` opens a SQLite file in WAL mode and writes the session baselines and refresh-token families that changed after each event. Failed writes are retried and counted in the run summary.
+
+`ttd serve --stream-state FILE` keeps SSF streams and undelivered SETs across restarts. A SET that a push receiver does not accept stays queued and is retried every 10 seconds. The file holds receiver authorization headers and is written mode 0600.
 
 ## Other commands
 
